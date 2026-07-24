@@ -14,7 +14,7 @@ describe('HTTP acceptance harness', () => {
   it('owns real Redis, Worker, temporary storage, and replaceable external operations', async () => {
     const now = vi.fn(() => Date.now());
     const resolveDns = vi.fn(async () => [{ address: '198.51.100.8', family: 4 as const }]);
-    const requestRedirect = vi.fn(async () => ({
+    const requestPinnedHttp = vi.fn(async () => ({
       location: 'https://weibo.com/video',
       statusCode: 302,
     }));
@@ -31,7 +31,7 @@ describe('HTTP acceptance harness', () => {
       externalServices: {
         inspectVideo,
         now,
-        requestRedirect,
+        requestPinnedHttp,
         resolveDns,
         runDownload,
         runMerge,
@@ -45,7 +45,7 @@ describe('HTTP acceptance harness', () => {
     expect(harness.app.externalServices).toEqual({
       now,
       inspectVideo,
-      requestRedirect,
+      requestPinnedHttp,
       resolveDns,
       runDownload,
       runMerge,

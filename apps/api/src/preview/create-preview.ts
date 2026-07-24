@@ -143,7 +143,7 @@ async function followRedirects(
   for (let redirectCount = 0; ; redirectCount += 1) {
     validateUrl(currentUrl);
     const addresses = await resolveSafeAddresses(externalServices, currentUrl.hostname);
-    const response = await externalServices.requestRedirect({
+    const response = await externalServices.requestPinnedHttp({
       approvedAddresses: addresses,
       signal,
       url: currentUrl,

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { buildApp } from '../src/app.js';
-import type { ExternalServices, RedirectRequest } from '../src/runtime/external-services.js';
+import type { ExternalServices, PinnedHttpRequest } from '../src/runtime/external-services.js';
 import { VideoInspectionError } from '../src/runtime/external-services.js';
 
 const apps: Array<ReturnType<typeof buildApp>> = [];
@@ -29,7 +29,7 @@ function createApp(overrides: Partial<ExternalServices> = {}) {
       videoId: '5054085358092320',
     })),
     now: vi.fn(() => Date.UTC(2026, 6, 24, 8)),
-    requestRedirect: vi.fn(async () => ({ statusCode: 200 })),
+    requestPinnedHttp: vi.fn(async () => ({ statusCode: 200 })),
     resolveDns: vi.fn(async () => [{ address: '8.8.8.8', family: 4 as const }]),
     runDownload: vi.fn(async () => ({ exitCode: 0 })),
     runMerge: vi.fn(async () => ({ exitCode: 0 })),
@@ -84,7 +84,7 @@ describe('video preview HTTP API', () => {
       };
       return [{ address: addresses[hostname] ?? '9.9.9.9', family: 4 as const }];
     });
-    const requestRedirect = vi.fn(async ({ url }: RedirectRequest) => {
+    const requestPinnedHttp = vi.fn(async ({ url }: PinnedHttpRequest) => {
       if (url.hostname === 't.cn') {
         return { location: 'https://www.weibo.com/redirect/first', statusCode: 302 };
       }
@@ -112,7 +112,7 @@ describe('video preview HTTP API', () => {
       title: '短链接视频',
       videoId: '5054085358092320',
     }));
-    const { app } = createApp({ inspectVideo, requestRedirect, resolveDns });
+    const { app } = createApp({ inspectVideo, requestPinnedHttp, resolveDns });
 
     const response = await app.inject({
       method: 'POST',
@@ -126,7 +126,7 @@ describe('video preview HTTP API', () => {
       'www.weibo.com',
       'weibo.com',
     ]);
-    expect(requestRedirect.mock.calls.map(([request]) => request.approvedAddresses)).toEqual([
+    expect(requestPinnedHttp.mock.calls.map(([request]) => request.approvedAddresses)).toEqual([
       [{ address: '8.8.8.8', family: 4 }],
       [{ address: '8.8.4.4', family: 4 }],
       [{ address: '1.1.1.1', family: 4 }],
@@ -140,7 +140,7 @@ describe('video preview HTTP API', () => {
   });
 
   it('rejects a redirect resolving to a private address before connecting to it', async () => {
-    const requestRedirect = vi
+    const requestPinnedHttp = vi
       .fn()
       .mockResolvedValueOnce({
         location: 'https://weibo.com/tv/show/1034:5054085358092320',
@@ -151,7 +151,7 @@ describe('video preview HTTP API', () => {
       .fn()
       .mockResolvedValueOnce([{ address: '8.8.8.8', family: 4 }])
       .mockResolvedValueOnce([{ address: '127.0.0.1', family: 4 }]);
-    const { app } = createApp({ requestRedirect, resolveDns });
+    const { app } = createApp({ requestPinnedHttp, resolveDns });
 
     const response = await app.inject({
       method: 'POST',
@@ -163,7 +163,7 @@ describe('video preview HTTP API', () => {
     expect(response.json()).toEqual({
       error: { code: 'UNSAFE_ADDRESS', message: '该地址未通过安全检查。' },
     });
-    expect(requestRedirect).toHaveBeenCalledTimes(1);
+    expect(requestPinnedHttp).toHaveBeenCalledTimes(1);
   });
 
   it('falls back to the highest MP4 format whose known size is at most 500 MB', async () => {
@@ -318,7 +318,11 @@ describe('video preview HTTP API', () => {
     '::1',
     'fe80::1',
     'ff02::1',
+    '2001:10::1',
     '2001:db8::1',
+    '2002::1',
+    '3ffe::1',
+    '3fff::1',
   ])('rejects forbidden resolved address %s', async (address) => {
     const family = address.includes(':') ? (6 as const) : (4 as const);
     const { app, externalServices } = createApp({
@@ -333,15 +337,15 @@ describe('video preview HTTP API', () => {
 
     expect(response.statusCode).toBe(403);
     expect(response.json()).toMatchObject({ error: { code: 'UNSAFE_ADDRESS' } });
-    expect(externalServices.requestRedirect).not.toHaveBeenCalled();
+    expect(externalServices.requestPinnedHttp).not.toHaveBeenCalled();
   });
 
   it('stops after at most five redirects', async () => {
-    const requestRedirect = vi.fn(async ({ url }: RedirectRequest) => ({
+    const requestPinnedHttp = vi.fn(async ({ url }: PinnedHttpRequest) => ({
       location: `https://weibo.com/123456/redirect${Number(url.pathname.match(/\d+$/)?.[0] ?? 0) + 1}`,
       statusCode: 302,
     }));
-    const { app } = createApp({ requestRedirect });
+    const { app } = createApp({ requestPinnedHttp });
 
     const response = await app.inject({
       method: 'POST',
@@ -351,7 +355,7 @@ describe('video preview HTTP API', () => {
 
     expect(response.statusCode).toBe(400);
     expect(response.json()).toMatchObject({ error: { code: 'TOO_MANY_REDIRECTS' } });
-    expect(requestRedirect).toHaveBeenCalledTimes(6);
+    expect(requestPinnedHttp).toHaveBeenCalledTimes(6);
   });
 
   it.each([

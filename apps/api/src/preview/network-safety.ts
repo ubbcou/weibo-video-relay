@@ -1,5 +1,14 @@
 import { isIP } from 'node:net';
 
+const GLOBAL_UNICAST_IPV6 = toIpv6Range('2000::', 3);
+const SPECIAL_USE_IPV6_RANGES = [
+  toIpv6Range('2001::', 23),
+  toIpv6Range('2001:db8::', 32),
+  toIpv6Range('2002::', 16),
+  toIpv6Range('3ffe::', 16),
+  toIpv6Range('3fff::', 20),
+];
+
 export function isPublicAddress(address: string): boolean {
   const version = isIP(address);
   if (version === 4) return isPublicIpv4(address);
@@ -35,6 +44,40 @@ function isPublicIpv6(address: string): boolean {
   const mappedIpv4 = normalized.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/)?.[1];
   if (mappedIpv4) return isPublicIpv4(mappedIpv4);
 
-  if (!normalized.startsWith('2') && !normalized.startsWith('3')) return false;
-  return !normalized.startsWith('2001:db8:');
+  const value = parseIpv6(normalized);
+  return (
+    matchesIpv6Range(value, GLOBAL_UNICAST_IPV6) &&
+    !SPECIAL_USE_IPV6_RANGES.some((range) => matchesIpv6Range(value, range))
+  );
+}
+
+interface Ipv6Range {
+  network: bigint;
+  prefixLength: number;
+}
+
+function toIpv6Range(network: string, prefixLength: number): Ipv6Range {
+  return { network: parseIpv6(network), prefixLength };
+}
+
+function matchesIpv6Range(value: bigint, range: Ipv6Range): boolean {
+  const shift = BigInt(128 - range.prefixLength);
+  return value >> shift === range.network >> shift;
+}
+
+function parseIpv6(address: string): bigint {
+  let expandedAddress = address;
+  const embeddedIpv4 = address.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
+  if (embeddedIpv4?.[1] && embeddedIpv4[2]) {
+    const octets = embeddedIpv4[2].split('.').map(Number);
+    expandedAddress = `${embeddedIpv4[1]}${((octets[0] ?? 0) * 256 + (octets[1] ?? 0)).toString(16)}:${((octets[2] ?? 0) * 256 + (octets[3] ?? 0)).toString(16)}`;
+  }
+
+  const [head = '', tail = ''] = expandedAddress.split('::');
+  const headParts = head.split(':').filter(Boolean);
+  const tailParts = tail.split(':').filter(Boolean);
+  const omittedCount = expandedAddress.includes('::') ? 8 - headParts.length - tailParts.length : 0;
+  const parts = [...headParts, ...Array<string>(omittedCount).fill('0'), ...tailParts];
+
+  return parts.reduce((value, part) => (value << 16n) | BigInt(`0x${part}`), 0n);
 }

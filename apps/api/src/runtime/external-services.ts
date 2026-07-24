@@ -3,7 +3,7 @@ export interface DnsAddress {
   family: 4 | 6;
 }
 
-export interface RedirectRequest {
+export interface PinnedHttpRequest {
   approvedAddresses: readonly DnsAddress[];
   body?: string;
   headers?: Readonly<Record<string, string>>;
@@ -12,7 +12,7 @@ export interface RedirectRequest {
   url: URL;
 }
 
-export interface RedirectResponse {
+export interface PinnedHttpResponse {
   body?: string;
   location?: string;
   statusCode: number;
@@ -72,7 +72,7 @@ export class VideoInspectionError extends Error {
 export interface ExternalServices {
   inspectVideo: (request: VideoInspectionRequest) => Promise<VideoInspection>;
   now: () => number;
-  requestRedirect: (request: RedirectRequest) => Promise<RedirectResponse>;
+  requestPinnedHttp: (request: PinnedHttpRequest) => Promise<PinnedHttpResponse>;
   resolveDns: (hostname: string) => Promise<readonly DnsAddress[]>;
   runDownload: (request: DownloadRequest) => Promise<ProcessResult>;
   runMerge: (request: MergeRequest) => Promise<ProcessResult>;
@@ -86,7 +86,7 @@ export function createFailClosedExternalServices(): ExternalServices {
   return {
     inspectVideo: unavailable,
     now: Date.now,
-    requestRedirect: unavailable,
+    requestPinnedHttp: unavailable,
     resolveDns: unavailable,
     runDownload: unavailable,
     runMerge: unavailable,
