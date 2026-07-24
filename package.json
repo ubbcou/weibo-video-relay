@@ -5,7 +5,7 @@
   "packageManager": "pnpm@10.15.1",
   "scripts": {
     "build": "pnpm -r build",
-    "check": "pnpm format:check && pnpm typecheck && pnpm test && pnpm build",
+    "check": "pnpm format:check && pnpm typecheck && pnpm test && pnpm build && pnpm test:acceptance",
     "dev": "docker compose up --build",
     "dev:down": "docker compose down",
     "format": "prettier --write .",

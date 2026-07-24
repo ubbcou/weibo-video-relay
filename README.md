@@ -64,7 +64,7 @@ pnpm test:acceptance
 pnpm build
 ```
 
-`pnpm test:acceptance` 需要 Docker 正在运行；它会创建隔离的临时 Redis 容器和真实 Worker 进程，测试结束后自动清理。
+`pnpm check` 包含 `pnpm test:acceptance`，因此完整检查需要 Docker 正在运行。验收测试会创建隔离的临时 Redis 容器和真实 Worker 进程，测试结束后自动清理。
 
 ## 服务边界
 

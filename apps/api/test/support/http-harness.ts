@@ -88,7 +88,7 @@ async function stopWorker(worker: ChildProcess | undefined): Promise<void> {
 
   if ((await Promise.race([exited.then(() => true), timedOut])) === false) {
     worker.kill('SIGKILL');
-    await once(worker, 'exit');
+    await exited;
   }
 }
 
