@@ -10,7 +10,9 @@
     "dev:down": "docker compose down",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
+    "pretypecheck": "pnpm --filter @ifnet/contracts build",
     "test": "vitest run",
+    "test:acceptance": "pnpm --filter @ifnet/worker... build && vitest run --config vitest.acceptance.config.ts",
     "typecheck": "pnpm -r typecheck"
   },
   "devDependencies": {

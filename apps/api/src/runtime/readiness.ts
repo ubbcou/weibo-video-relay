@@ -2,14 +2,18 @@ import { access, mkdir } from 'node:fs/promises';
 import { constants } from 'node:fs';
 
 import type { ReadyHealthResponse } from '@ifnet/contracts';
-import type { Redis } from 'ioredis';
+
+export interface ReadinessRedis {
+  get: (key: string) => Promise<string | null>;
+  ping: () => Promise<string>;
+}
 
 export interface ReadinessOptions {
   downloadsDirectory: string;
   heartbeatKey: string;
   heartbeatMaxAgeMs: number;
   now?: () => number;
-  redis: Redis;
+  redis: ReadinessRedis;
 }
 
 type Checks = ReadyHealthResponse['checks'];
@@ -28,7 +32,7 @@ export function createReadinessCheck(options: ReadinessOptions): () => Promise<C
   };
 }
 
-async function checkRedis(redis: Redis): Promise<Checks['redis']> {
+async function checkRedis(redis: ReadinessRedis): Promise<Checks['redis']> {
   try {
     await redis.ping();
     return { status: 'ok' };
@@ -48,7 +52,7 @@ async function checkStorage(downloadsDirectory: string): Promise<Checks['storage
 }
 
 async function checkWorker(
-  redis: Redis,
+  redis: ReadinessRedis,
   heartbeatKey: string,
   heartbeatMaxAgeMs: number,
   now: () => number,

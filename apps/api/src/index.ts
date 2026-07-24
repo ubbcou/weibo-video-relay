@@ -3,6 +3,7 @@ import process from 'node:process';
 import { Redis } from 'ioredis';
 
 import { buildApp } from './app.js';
+import { createFailClosedExternalServices } from './runtime/external-services.js';
 import { createReadinessCheck } from './runtime/readiness.js';
 
 const host = process.env.HOST ?? '0.0.0.0';
@@ -23,6 +24,7 @@ const app = buildApp({
     heartbeatMaxAgeMs,
     redis,
   }),
+  externalServices: createFailClosedExternalServices(),
   logger: true,
 });
 

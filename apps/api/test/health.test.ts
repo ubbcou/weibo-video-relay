@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { buildApp } from '../src/app.js';
+import { createFailClosedExternalServices } from '../src/runtime/external-services.js';
 
 const apps: Array<ReturnType<typeof buildApp>> = [];
 
@@ -16,6 +17,7 @@ describe('health HTTP API', () => {
         storage: { status: 'ok' },
         worker: { status: 'ok' },
       }),
+      externalServices: createFailClosedExternalServices(),
     });
     apps.push(app);
 
@@ -32,6 +34,7 @@ describe('health HTTP API', () => {
         storage: { status: 'ok' },
         worker: { status: 'ok' },
       }),
+      externalServices: createFailClosedExternalServices(),
     });
     apps.push(app);
 
@@ -53,6 +56,7 @@ describe('health HTTP API', () => {
       checkReadiness: async () => {
         throw new Error('redis://secret@example.internal');
       },
+      externalServices: createFailClosedExternalServices(),
     });
     apps.push(app);
 

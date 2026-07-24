@@ -1,0 +1,189 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import process from 'node:process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+import type { FastifyInstance } from 'fastify';
+import { Redis } from 'ioredis';
+
+import { buildApp } from '../../src/app.js';
+import type { ExternalServices } from '../../src/runtime/external-services.js';
+import { createReadinessCheck } from '../../src/runtime/readiness.js';
+
+const execFileAsync = promisify(execFile);
+const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
+
+export interface HttpHarnessOptions {
+  externalServices: ExternalServices;
+}
+
+export interface HttpHarness {
+  app: FastifyInstance;
+  close: () => Promise<void>;
+  downloadsDirectory: string;
+  externalServices: ExternalServices;
+  redisUrl: string;
+  workerPid: number;
+}
+
+async function startRedis(containerName: string): Promise<string> {
+  await execFileAsync('docker', [
+    'run',
+    '--detach',
+    '--rm',
+    '--name',
+    containerName,
+    '--publish',
+    '127.0.0.1::6379',
+    'redis:7.4-alpine',
+  ]);
+  const { stdout } = await execFileAsync('docker', ['port', containerName, '6379/tcp']);
+  const match = stdout.trim().match(/127\.0\.0\.1:(\d+)/);
+
+  if (!match?.[1]) throw new Error('Docker did not publish the Redis test port');
+  return `redis://127.0.0.1:${match[1]}`;
+}
+
+function startWorker(redisUrl: string, heartbeatKey: string): ChildProcess {
+  return spawn(process.execPath, [join(repositoryRoot, 'apps/worker/dist/index.js')], {
+    cwd: repositoryRoot,
+    env: {
+      ...process.env,
+      REDIS_URL: redisUrl,
+      WORKER_HEARTBEAT_INTERVAL_MS: '100',
+      WORKER_HEARTBEAT_KEY: heartbeatKey,
+      WORKER_HEARTBEAT_TTL_MS: '5000',
+    },
+    stdio: 'ignore',
+  });
+}
+
+async function waitForWorker(
+  redis: Redis,
+  heartbeatKey: string,
+  worker: ChildProcess,
+): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (worker.exitCode !== null)
+      throw new Error(`Test worker exited with code ${worker.exitCode}`);
+    if ((await redis.get(heartbeatKey)) !== null) return;
+    await delay(25);
+  }
+
+  throw new Error('Timed out waiting for the test worker heartbeat');
+}
+
+async function stopWorker(worker: ChildProcess | undefined): Promise<void> {
+  if (!worker || worker.exitCode !== null) return;
+
+  const exited = once(worker, 'exit');
+  worker.kill('SIGTERM');
+  const timedOut = delay(3_000).then(() => false);
+
+  if ((await Promise.race([exited.then(() => true), timedOut])) === false) {
+    worker.kill('SIGKILL');
+    await once(worker, 'exit');
+  }
+}
+
+function isMissingContainerError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'stderr' in error &&
+    String(error.stderr).includes('No such container')
+  );
+}
+
+export async function createHttpHarness(options: HttpHarnessOptions): Promise<HttpHarness> {
+  const downloadsDirectory = await mkdtemp(join(tmpdir(), 'ifnet-http-'));
+  const containerName = `ifnet-http-${randomUUID()}`;
+  const heartbeatKey = `worker:heartbeat:${randomUUID()}`;
+  let app: FastifyInstance | undefined;
+  let redis: Redis | undefined;
+  let worker: ChildProcess | undefined;
+  let closed = false;
+  let closing: Promise<void> | undefined;
+
+  async function cleanUp(): Promise<void> {
+    const failures: unknown[] = [];
+    const attempt = async (action: () => Promise<unknown>): Promise<void> => {
+      try {
+        await action();
+      } catch (error) {
+        failures.push(error);
+      }
+    };
+
+    await attempt(async () => app?.close());
+    await attempt(async () => stopWorker(worker));
+    redis?.disconnect();
+    await attempt(async () => {
+      try {
+        await execFileAsync('docker', ['rm', '--force', containerName]);
+      } catch (error) {
+        if (!isMissingContainerError(error)) throw error;
+      }
+    });
+    await attempt(async () => rm(downloadsDirectory, { force: true, recursive: true }));
+
+    if (failures.length > 0) throw failures[0];
+    closed = true;
+  }
+
+  async function close(): Promise<void> {
+    if (closed) return;
+    if (closing) return closing;
+
+    closing = cleanUp().finally(() => {
+      closing = undefined;
+    });
+    return closing;
+  }
+
+  try {
+    const redisUrl = await startRedis(containerName);
+    redis = new Redis(redisUrl, {
+      connectTimeout: 1_000,
+      lazyConnect: true,
+      maxRetriesPerRequest: 1,
+      retryStrategy: (attempt) => (attempt < 50 ? 20 : null),
+    });
+    await redis.connect();
+    await redis.ping();
+
+    worker = startWorker(redisUrl, heartbeatKey);
+    await waitForWorker(redis, heartbeatKey, worker);
+
+    app = buildApp({
+      checkReadiness: createReadinessCheck({
+        downloadsDirectory,
+        heartbeatKey,
+        heartbeatMaxAgeMs: 5_000,
+        now: options.externalServices.now,
+        redis,
+      }),
+      externalServices: options.externalServices,
+    });
+
+    if (worker.pid === undefined) throw new Error('Test worker did not start');
+
+    return {
+      app,
+      close,
+      downloadsDirectory,
+      externalServices: options.externalServices,
+      redisUrl,
+      workerPid: worker.pid,
+    };
+  } catch (error) {
+    await close().catch(() => undefined);
+    throw error;
+  }
+}
