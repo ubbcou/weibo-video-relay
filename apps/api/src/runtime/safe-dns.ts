@@ -21,10 +21,11 @@ export class SafeDnsError extends Error {
 export async function resolvePublicAddresses(
   resolveDns: ExternalServices['resolveDns'],
   hostname: string,
+  signal: AbortSignal,
 ): Promise<readonly DnsAddress[]> {
   let addresses: readonly DnsAddress[];
   try {
-    addresses = await resolveDns(hostname);
+    addresses = await resolveDns(hostname, signal);
   } catch {
     throw new SafeDnsError('lookup_failed');
   }

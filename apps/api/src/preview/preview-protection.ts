@@ -68,6 +68,13 @@ interface Counter {
   window: number;
 }
 
+interface QuotaWindow {
+  day: number;
+  minute: number;
+  resetsAt: string;
+  resetsAtMs: number;
+}
+
 export function createMemoryPreviewProtectionStore(): PreviewProtectionStore {
   const cachedPreviews = new Map<string, { expiresAt: number; preview: CachedPreview }>();
   const dailyCounters = new Map<string, Counter>();
@@ -76,36 +83,22 @@ export function createMemoryPreviewProtectionStore(): PreviewProtectionStore {
 
   return {
     async consumeQuota(clientIp, now) {
-      const minuteWindow = Math.floor(now / MINUTE_MS);
-      const dayWindow = Math.floor((now + SHANGHAI_OFFSET_MS) / DAY_MS);
-      const minute = currentCounter(minuteCounters, clientIp, minuteWindow);
-      const daily = currentCounter(dailyCounters, clientIp, dayWindow);
-      const resetsAt = new Date((dayWindow + 1) * DAY_MS - SHANGHAI_OFFSET_MS).toISOString();
+      const window = quotaWindowAt(now);
+      const minute = currentCounter(minuteCounters, clientIp, window.minute);
+      const daily = currentCounter(dailyCounters, clientIp, window.day);
 
       if (minute.count >= MINUTE_LIMIT) {
-        return {
-          allowed: false,
-          limit: 'minute',
-          quota: createQuota(minute.count, daily.count, resetsAt),
-          retryAfterSeconds: Math.ceil(((minuteWindow + 1) * MINUTE_MS - now) / 1000),
-        };
+        return rejectedQuotaDecision('minute', minute.count, daily.count, window, now);
       }
       if (daily.count >= DAILY_LIMIT) {
-        return {
-          allowed: false,
-          limit: 'daily',
-          quota: createQuota(minute.count, daily.count, resetsAt),
-          retryAfterSeconds: Math.ceil(
-            ((dayWindow + 1) * DAY_MS - SHANGHAI_OFFSET_MS - now) / 1000,
-          ),
-        };
+        return rejectedQuotaDecision('daily', minute.count, daily.count, window, now);
       }
 
       minute.count += 1;
       daily.count += 1;
       return {
         allowed: true,
-        quota: createQuota(minute.count, daily.count, resetsAt),
+        quota: createQuota(minute.count, daily.count, window.resetsAt),
       };
     },
     async getCachedPreview(cacheKey, now) {
@@ -152,41 +145,30 @@ export function createRedisPreviewProtectionStore(
 
   return {
     async consumeQuota(clientIp, now) {
-      const minuteWindow = Math.floor(now / MINUTE_MS);
-      const dayWindow = Math.floor((now + SHANGHAI_OFFSET_MS) / DAY_MS);
+      const window = quotaWindowAt(now);
       const clientKey = hashed(clientIp);
       const raw = await redis.eval(
         CONSUME_QUOTA_SCRIPT,
         2,
-        `${prefix}:quota:minute:${clientKey}:${minuteWindow}`,
-        `${prefix}:quota:daily:${clientKey}:${dayWindow}`,
+        `${prefix}:quota:minute:${clientKey}:${window.minute}`,
+        `${prefix}:quota:daily:${clientKey}:${window.day}`,
         MINUTE_LIMIT,
         DAILY_LIMIT,
         COUNTER_CLEANUP_SECONDS,
       );
       const [allowed, limit, minuteCount, dailyCount] = (raw as Array<number | string>).map(Number);
-      const resetsAtMs = (dayWindow + 1) * DAY_MS - SHANGHAI_OFFSET_MS;
-      const quota = createQuota(
-        minuteCount ?? 0,
-        dailyCount ?? 0,
-        new Date(resetsAtMs).toISOString(),
-      );
+      const currentMinuteCount = minuteCount ?? 0;
+      const currentDailyCount = dailyCount ?? 0;
+      const quota = createQuota(currentMinuteCount, currentDailyCount, window.resetsAt);
 
       if (allowed === 1) return { allowed: true, quota };
-      if (limit === 1) {
-        return {
-          allowed: false,
-          limit: 'minute',
-          quota,
-          retryAfterSeconds: Math.ceil(((minuteWindow + 1) * MINUTE_MS - now) / 1000),
-        };
-      }
-      return {
-        allowed: false,
-        limit: 'daily',
-        quota,
-        retryAfterSeconds: Math.ceil((resetsAtMs - now) / 1000),
-      };
+      return rejectedQuotaDecision(
+        limit === 1 ? 'minute' : 'daily',
+        currentMinuteCount,
+        currentDailyCount,
+        window,
+        now,
+      );
     },
     async getCachedPreview(cacheKey, now) {
       const redisKey = cacheKeyFor(cacheKey);
@@ -239,6 +221,33 @@ function currentCounter(counters: Map<string, Counter>, key: string, window: num
   const counter = { count: 0, window };
   counters.set(key, counter);
   return counter;
+}
+
+function quotaWindowAt(now: number): QuotaWindow {
+  const day = Math.floor((now + SHANGHAI_OFFSET_MS) / DAY_MS);
+  const resetsAtMs = (day + 1) * DAY_MS - SHANGHAI_OFFSET_MS;
+  return {
+    day,
+    minute: Math.floor(now / MINUTE_MS),
+    resetsAt: new Date(resetsAtMs).toISOString(),
+    resetsAtMs,
+  };
+}
+
+function rejectedQuotaDecision(
+  limit: 'daily' | 'minute',
+  minuteCount: number,
+  dailyCount: number,
+  window: QuotaWindow,
+  now: number,
+): QuotaDecision {
+  const retryAt = limit === 'minute' ? (window.minute + 1) * MINUTE_MS : window.resetsAtMs;
+  return {
+    allowed: false,
+    limit,
+    quota: createQuota(minuteCount, dailyCount, window.resetsAt),
+    retryAfterSeconds: Math.ceil((retryAt - now) / 1000),
+  };
 }
 
 function createQuota(minuteCount: number, dailyCount: number, resetsAt: string): PreviewQuota {

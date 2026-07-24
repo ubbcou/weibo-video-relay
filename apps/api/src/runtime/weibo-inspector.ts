@@ -109,7 +109,7 @@ async function requestWeibo(
 ) {
   let addresses;
   try {
-    addresses = await resolvePublicAddresses(dependencies.resolveDns, url.hostname);
+    addresses = await resolvePublicAddresses(dependencies.resolveDns, url.hostname, signal);
   } catch (error) {
     if (error instanceof SafeDnsError && error.failure === 'unsafe_address') {
       throw new VideoInspectionError('unsafe_address');

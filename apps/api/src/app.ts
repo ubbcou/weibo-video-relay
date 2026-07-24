@@ -3,14 +3,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import Fastify, { type FastifyInstance } from 'fastify';
 
-import type { ReadyHealthResponse } from '@ifnet/contracts';
+import type { PreviewQuota, PreviewSuccessResponse, ReadyHealthResponse } from '@ifnet/contracts';
 
 import type { ExternalServices } from './runtime/external-services.js';
 import {
   PREVIEW_CACHE_TTL_MS,
   PREVIEW_RESOLUTION_TIMEOUT_MS,
 } from './preview/preview-constants.js';
-import { createPreview, createPreviewFromCache } from './preview/create-preview.js';
+import {
+  createPreview,
+  createPreviewFromCache,
+  type CachedPreview,
+} from './preview/create-preview.js';
 import {
   createMemoryPreviewProtectionStore,
   type PreviewProtectionStore,
@@ -80,10 +84,9 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
     const cacheKey = normalizePreviewUrl(request.body?.url);
     const cachedPreview = await previewProtection.getCachedPreview(cacheKey, now);
     if (cachedPreview) {
-      return reply.code(200).send({
-        ...createPreviewFromCache(cachedPreview, now, tokenSecret),
-        quota: quota.quota,
-      });
+      return reply
+        .code(200)
+        .send(createCachedPreviewResponse(cachedPreview, now, tokenSecret, quota.quota));
     }
 
     const leaseId = randomUUID();
@@ -93,10 +96,11 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
       const currentTime = dependencies.externalServices.now();
       const completedPreview = await previewProtection.getCachedPreview(cacheKey, currentTime);
       if (completedPreview) {
-        return reply.code(200).send({
-          ...createPreviewFromCache(completedPreview, currentTime, tokenSecret),
-          quota: quota.quota,
-        });
+        return reply
+          .code(200)
+          .send(
+            createCachedPreviewResponse(completedPreview, currentTime, tokenSecret, quota.quota),
+          );
       }
       acquisition = await previewProtection.tryAcquireResolution(cacheKey, leaseId, currentTime);
     }
@@ -115,6 +119,21 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
     }
 
     try {
+      const acquiredAt = dependencies.externalServices.now();
+      const acquiredCachedPreview = await previewProtection.getCachedPreview(cacheKey, acquiredAt);
+      if (acquiredCachedPreview) {
+        return reply
+          .code(200)
+          .send(
+            createCachedPreviewResponse(
+              acquiredCachedPreview,
+              acquiredAt,
+              tokenSecret,
+              quota.quota,
+            ),
+          );
+      }
+
       const abortController = new AbortController();
       let timeout: ReturnType<typeof setTimeout> | undefined;
       const timedOut = new Promise<undefined>((resolve) => {
@@ -156,6 +175,15 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
   });
 
   return app;
+}
+
+function createCachedPreviewResponse(
+  preview: CachedPreview,
+  now: number,
+  tokenSecret: string,
+  quota: PreviewQuota,
+): PreviewSuccessResponse {
+  return { ...createPreviewFromCache(preview, now, tokenSecret), quota };
 }
 
 function normalizePreviewUrl(rawUrl: unknown): string {

@@ -3,6 +3,7 @@ import { access } from 'node:fs/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
+import { createSuccessfulVideoInspection } from './support/video-inspection.js';
 
 const harnesses: HttpHarness[] = [];
 
@@ -72,40 +73,12 @@ describe('HTTP acceptance harness', () => {
     let now = Date.UTC(2026, 6, 24, 8);
     const pendingInspections: Array<() => void> = [];
     let inspectionAttempts = 0;
-    const successfulInspection = {
-      durationSeconds: 95,
-      formats: [
-        {
-          container: 'mp4',
-          estimatedBytes: 120 * 1024 * 1024,
-          formatId: 'mp4-1080p',
-          height: 1080,
-          mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
-          width: 1920,
-        },
-      ],
-      thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
-      title: '测试视频',
-      videoId: '5054085358092320',
-    };
+    const successfulInspection = createSuccessfulVideoInspection();
     const inspectVideo = vi.fn(() => {
       inspectionAttempts += 1;
       if (inspectionAttempts > 2) return Promise.resolve(successfulInspection);
 
-      return new Promise<{
-        durationSeconds: number;
-        formats: readonly {
-          container: string;
-          estimatedBytes: number;
-          formatId: string;
-          height: number;
-          mediaUrl: string;
-          width: number;
-        }[];
-        thumbnailUrl: string;
-        title: string;
-        videoId: string;
-      }>((resolve) => {
+      return new Promise<ReturnType<typeof createSuccessfulVideoInspection>>((resolve) => {
         pendingInspections.push(() => resolve(successfulInspection));
       });
     });

@@ -74,7 +74,7 @@ export interface ExternalServices {
   inspectVideo: (request: VideoInspectionRequest) => Promise<VideoInspection>;
   now: () => number;
   requestPinnedHttp: (request: PinnedHttpRequest) => Promise<PinnedHttpResponse>;
-  resolveDns: (hostname: string) => Promise<readonly DnsAddress[]>;
+  resolveDns: (hostname: string, signal: AbortSignal) => Promise<readonly DnsAddress[]>;
   runDownload: (request: DownloadRequest) => Promise<ProcessResult>;
   runMerge: (request: MergeRequest) => Promise<ProcessResult>;
 }

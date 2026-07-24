@@ -1,12 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { buildApp } from '../src/app.js';
+import type { CachedPreview } from '../src/preview/create-preview.js';
+import {
+  createMemoryPreviewProtectionStore,
+  type PreviewProtectionStore,
+} from '../src/preview/preview-protection.js';
 import type {
   ExternalServices,
   PinnedHttpRequest,
   PinnedHttpResponse,
 } from '../src/runtime/external-services.js';
 import { createWeiboInspector } from '../src/runtime/weibo-inspector.js';
+import { createSuccessfulVideoInspection } from './support/video-inspection.js';
 
 const apps: Array<ReturnType<typeof buildApp>> = [];
 
@@ -15,24 +21,12 @@ afterEach(async () => {
   await Promise.all(apps.splice(0).map((app) => app.close()));
 });
 
-function createApp(overrides: Partial<ExternalServices> = {}) {
+function createApp(
+  overrides: Partial<ExternalServices> = {},
+  previewProtection?: PreviewProtectionStore,
+) {
   const externalServices: ExternalServices = {
-    inspectVideo: vi.fn(async () => ({
-      durationSeconds: 95,
-      formats: [
-        {
-          container: 'mp4',
-          estimatedBytes: 120 * 1024 * 1024,
-          formatId: 'mp4-1080p',
-          height: 1080,
-          mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
-          width: 1920,
-        },
-      ],
-      thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
-      title: '测试视频',
-      videoId: '5054085358092320',
-    })),
+    inspectVideo: vi.fn(async () => createSuccessfulVideoInspection()),
     now: vi.fn(() => Date.UTC(2026, 6, 24, 8)),
     requestPinnedHttp: vi.fn(async () => ({ statusCode: 200 })),
     resolveDns: vi.fn(async () => [{ address: '8.8.8.8', family: 4 as const }]),
@@ -47,6 +41,7 @@ function createApp(overrides: Partial<ExternalServices> = {}) {
       worker: { status: 'ok' },
     }),
     externalServices,
+    previewProtection,
     previewTokenSecret: 'test-preview-token-secret',
   });
   apps.push(app);
@@ -325,29 +320,53 @@ describe('video preview HTTP API', () => {
     expect(externalServices.inspectVideo).toHaveBeenCalledTimes(2);
   });
 
+  it('rechecks the cache after acquiring the resolution lease', async () => {
+    const cachedPreview: CachedPreview = {
+      canCreateTask: true,
+      durationSeconds: 30,
+      estimatedBytes: 10 * 1024 * 1024,
+      formatId: 'cached-720p',
+      mediaUrl: 'https://f.video.weibocdn.com/cached.mp4',
+      resolution: '1280×720',
+      sizeKnown: true,
+      sourceUrl: 'https://weibo.com/tv/show/1034:cached',
+      thumbnailUrl: 'https://wx1.sinaimg.cn/cached.jpg',
+      title: '竞态期间写入的缓存',
+      videoId: 'cached',
+    };
+    const baseProtection = createMemoryPreviewProtectionStore();
+    const previewProtection: PreviewProtectionStore = {
+      ...baseProtection,
+      getCachedPreview: vi
+        .fn<PreviewProtectionStore['getCachedPreview']>()
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValue(cachedPreview),
+    };
+    const inspectVideo = vi.fn<ExternalServices['inspectVideo']>();
+    const { app, externalServices } = createApp({ inspectVideo }, previewProtection);
+
+    const response = await app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:cached' },
+      url: '/api/previews',
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      selectedFormat: 'cached-720p',
+      title: '竞态期间写入的缓存',
+      videoId: 'cached',
+    });
+    expect(externalServices.requestPinnedHttp).not.toHaveBeenCalled();
+    expect(inspectVideo).not.toHaveBeenCalled();
+  });
+
   it('allows at most two real resolutions at once', async () => {
     const pending: Array<() => void> = [];
     const inspectVideo = vi.fn(
       () =>
         new Promise<Awaited<ReturnType<ExternalServices['inspectVideo']>>>((resolve) => {
-          pending.push(() =>
-            resolve({
-              durationSeconds: 95,
-              formats: [
-                {
-                  container: 'mp4',
-                  estimatedBytes: 120 * 1024 * 1024,
-                  formatId: 'mp4-1080p',
-                  height: 1080,
-                  mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
-                  width: 1920,
-                },
-              ],
-              thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
-              title: '测试视频',
-              videoId: '5054085358092320',
-            }),
-          );
+          pending.push(() => resolve(createSuccessfulVideoInspection()));
         }),
     );
     const { app } = createApp({ inspectVideo });
@@ -381,22 +400,6 @@ describe('video preview HTTP API', () => {
 
   it('aborts a resolution after twenty seconds and releases its capacity', async () => {
     let aborted = false;
-    const successfulInspection = {
-      durationSeconds: 95,
-      formats: [
-        {
-          container: 'mp4',
-          estimatedBytes: 120 * 1024 * 1024,
-          formatId: 'mp4-1080p',
-          height: 1080,
-          mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
-          width: 1920,
-        },
-      ],
-      thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
-      title: '测试视频',
-      videoId: '5054085358092320',
-    };
     const inspectVideo = vi
       .fn<ExternalServices['inspectVideo']>()
       .mockImplementationOnce(
@@ -412,7 +415,7 @@ describe('video preview HTTP API', () => {
             );
           }),
       )
-      .mockResolvedValue(successfulInspection);
+      .mockResolvedValue(createSuccessfulVideoInspection());
     const { app } = createApp({ inspectVideo });
     await app.ready();
     vi.useFakeTimers({ toFake: ['clearTimeout', 'setTimeout'] });
@@ -439,28 +442,48 @@ describe('video preview HTTP API', () => {
     expect(afterTimeout.statusCode).toBe(200);
   });
 
+  it('aborts a hanging DNS resolution after twenty seconds', async () => {
+    let aborted = false;
+    const resolveDns = vi.fn<ExternalServices['resolveDns']>(
+      (_hostname, signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener(
+            'abort',
+            () => {
+              aborted = true;
+              reject(signal.reason);
+            },
+            { once: true },
+          );
+        }),
+    );
+    const { app, externalServices } = createApp({ resolveDns });
+    await app.ready();
+    vi.useFakeTimers({ toFake: ['clearTimeout', 'setTimeout'] });
+
+    const pending = app
+      .inject({
+        method: 'POST',
+        payload: { url: 'https://weibo.com/tv/show/1034:dns-timeout' },
+        url: '/api/previews',
+      })
+      .then((response) => response);
+    await vi.waitFor(() => expect(resolveDns).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(20_000);
+    const response = await pending;
+
+    expect(response.statusCode).toBe(504);
+    expect(response.json()).toMatchObject({ error: { code: 'PREVIEW_TIMEOUT' } });
+    expect(aborted).toBe(true);
+    expect(externalServices.requestPinnedHttp).not.toHaveBeenCalled();
+  });
+
   it('coalesces concurrent requests for the same normalized URL', async () => {
     let finishInspection: (() => void) | undefined;
     const inspectVideo = vi.fn(
       () =>
         new Promise<Awaited<ReturnType<ExternalServices['inspectVideo']>>>((resolve) => {
-          finishInspection = () =>
-            resolve({
-              durationSeconds: 95,
-              formats: [
-                {
-                  container: 'mp4',
-                  estimatedBytes: 120 * 1024 * 1024,
-                  formatId: 'mp4-1080p',
-                  height: 1080,
-                  mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
-                  width: 1920,
-                },
-              ],
-              thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
-              title: '测试视频',
-              videoId: '5054085358092320',
-            });
+          finishInspection = () => resolve(createSuccessfulVideoInspection());
         }),
     );
     const { app } = createApp({ inspectVideo });

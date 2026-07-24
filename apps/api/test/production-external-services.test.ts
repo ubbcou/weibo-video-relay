@@ -1,13 +1,15 @@
+import { Resolver } from 'node:dns/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createProductionExternalServices } from '../src/runtime/production-external-services.js';
 
 const servers: ReturnType<typeof createServer>[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(
     servers
       .splice(0)
@@ -16,6 +18,22 @@ afterEach(async () => {
 });
 
 describe('production external services', () => {
+  it('cancels pending DNS queries when the request is aborted', async () => {
+    const pendingDns = new Promise<string[]>(() => undefined);
+    vi.spyOn(Resolver.prototype, 'resolve4').mockReturnValue(pendingDns);
+    vi.spyOn(Resolver.prototype, 'resolve6').mockReturnValue(pendingDns);
+    const cancel = vi.spyOn(Resolver.prototype, 'cancel');
+    const externalServices = createProductionExternalServices();
+    const abortController = new AbortController();
+    const reason = new Error('preview timed out');
+
+    const pending = externalServices.resolveDns('weibo.com', abortController.signal);
+    abortController.abort(reason);
+
+    await expect(pending).rejects.toBe(reason);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
   it('connects through the pinned address when Node requests all lookup results', async () => {
     const server = createServer((_request, response) => response.end('ok'));
     servers.push(server);

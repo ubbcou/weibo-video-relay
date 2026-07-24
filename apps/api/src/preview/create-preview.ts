@@ -11,7 +11,7 @@ import {
 } from '../runtime/external-services.js';
 import { resolvePublicAddresses, SafeDnsError } from '../runtime/safe-dns.js';
 import { isWeiboVisitorRedirect } from '../runtime/weibo-inspector.js';
-import { PREVIEW_CACHE_TTL_MS, PREVIEW_RESOLUTION_TIMEOUT_MS } from './preview-constants.js';
+import { PREVIEW_RESOLUTION_TIMEOUT_MS, PREVIEW_TOKEN_TTL_MS } from './preview-constants.js';
 
 const MAX_BYTES = 500 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
@@ -124,7 +124,7 @@ export function createPreviewFromCache(
   now: number,
   tokenSecret: string,
 ): Omit<PreviewSuccessResponse, 'quota'> {
-  const expiresAt = now + PREVIEW_CACHE_TTL_MS;
+  const expiresAt = now + PREVIEW_TOKEN_TTL_MS;
   const previewToken = signPreviewToken(
     {
       expiresAt,
@@ -193,7 +193,7 @@ async function followRedirects(
 
   for (let redirectCount = 0; ; redirectCount += 1) {
     validateUrl(currentUrl);
-    const addresses = await resolveSafeAddresses(externalServices, currentUrl.hostname);
+    const addresses = await resolveSafeAddresses(externalServices, currentUrl.hostname, signal);
     const response = await externalServices.requestPinnedHttp({
       approvedAddresses: addresses,
       signal,
@@ -222,9 +222,10 @@ async function followRedirects(
 async function resolveSafeAddresses(
   externalServices: ExternalServices,
   hostname: string,
+  signal: AbortSignal,
 ): Promise<readonly DnsAddress[]> {
   try {
-    return await resolvePublicAddresses(externalServices.resolveDns, hostname);
+    return await resolvePublicAddresses(externalServices.resolveDns, hostname, signal);
   } catch (error) {
     if (error instanceof SafeDnsError && error.failure === 'unsafe_address') {
       throw new PreviewError('UNSAFE_ADDRESS', 403);

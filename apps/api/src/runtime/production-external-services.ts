@@ -1,4 +1,4 @@
-import { lookup } from 'node:dns/promises';
+import { Resolver } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 
@@ -14,11 +14,46 @@ import { createWeiboInspector } from './weibo-inspector.js';
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 export function createProductionExternalServices(): ExternalServices {
-  const resolveDns = async (hostname: string): Promise<readonly DnsAddress[]> => {
-    const records = await lookup(hostname, { all: true, verbatim: true });
-    return records.flatMap(({ address, family }): DnsAddress[] =>
-      family === 4 || family === 6 ? [{ address, family }] : [],
-    );
+  const resolveDns = async (
+    hostname: string,
+    signal: AbortSignal,
+  ): Promise<readonly DnsAddress[]> => {
+    const resolver = new Resolver();
+    let rejectAborted: (reason: unknown) => void = () => undefined;
+    const aborted = new Promise<never>((_resolve, reject) => {
+      rejectAborted = reject;
+    });
+    const cancel = () => {
+      resolver.cancel();
+      rejectAborted(signal.reason ?? new Error('DNS lookup aborted'));
+    };
+    signal.throwIfAborted();
+    signal.addEventListener('abort', cancel, { once: true });
+
+    try {
+      const [ipv4, ipv6] = await Promise.race([
+        Promise.allSettled([resolver.resolve4(hostname), resolver.resolve6(hostname)]),
+        aborted,
+      ]);
+      signal.throwIfAborted();
+      const addresses: DnsAddress[] = [];
+      if (ipv4.status === 'fulfilled') {
+        addresses.push(...ipv4.value.map((address) => ({ address, family: 4 as const })));
+      }
+      if (ipv6.status === 'fulfilled') {
+        addresses.push(...ipv6.value.map((address) => ({ address, family: 6 as const })));
+      }
+      if (addresses.length === 0) {
+        throw ipv4.status === 'rejected'
+          ? ipv4.reason
+          : ipv6.status === 'rejected'
+            ? ipv6.reason
+            : new Error('DNS lookup returned no addresses');
+      }
+      return addresses;
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
   };
   const requestPinnedHttp = (request: PinnedHttpRequest) => sendPinnedHttpRequest(request);
 
