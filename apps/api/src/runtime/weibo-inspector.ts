@@ -1,4 +1,3 @@
-import { isPublicAddress } from '../preview/network-safety.js';
 import {
   VideoInspectionError,
   type ExternalServices,
@@ -6,28 +5,39 @@ import {
   type VideoFormat,
   type VideoInspection,
 } from './external-services.js';
+import { resolvePublicAddresses, SafeDnsError } from './safe-dns.js';
+
+interface WeiboInspectorDependencies {
+  requestPinnedHttp: ExternalServices['requestPinnedHttp'];
+  resolveDns: ExternalServices['resolveDns'];
+}
+
+interface WeiboVisitorSession {
+  cookie?: string;
+}
+
+const VISITOR_HOSTS = new Set(['passport.weibo.com', 'visitor.passport.weibo.cn']);
 
 export function createWeiboInspector(
-  resolveDns: ExternalServices['resolveDns'],
-  requestPinnedHttp: ExternalServices['requestPinnedHttp'],
+  dependencies: WeiboInspectorDependencies,
 ): ExternalServices['inspectVideo'] {
-  return ({ signal, url }) => inspectWeiboVideo(url, signal, resolveDns, requestPinnedHttp);
+  return ({ signal, url }) => inspectWeiboVideo(url, signal, dependencies);
 }
 
 async function inspectWeiboVideo(
   sourceUrl: URL,
   signal: AbortSignal,
-  resolveDns: ExternalServices['resolveDns'],
-  requestPinnedHttp: ExternalServices['requestPinnedHttp'],
+  dependencies: WeiboInspectorDependencies,
 ): Promise<VideoInspection> {
   const sourceId = getSourceId(sourceUrl);
   let statusId = sourceId;
+  const visitorSession: WeiboVisitorSession = {};
 
-  if (sourceUrl.pathname.startsWith('/tv/show/')) {
+  if (sourceUrl.pathname.startsWith('/tv/show/') || sourceUrl.searchParams.has('fid')) {
     const componentUrl = new URL('https://weibo.com/tv/api/component');
     componentUrl.searchParams.set('page', `/tv/show/${sourceId}`);
     const body = `data=${encodeURIComponent(JSON.stringify({ Component_Play_Playinfo: { oid: sourceId } }))}`;
-    const component = await requestWeiboJson(componentUrl, signal, resolveDns, requestPinnedHttp, {
+    const component = await requestWeiboJson(componentUrl, signal, dependencies, visitorSession, {
       body,
       headers: {
         'content-type': 'application/x-www-form-urlencoded',
@@ -44,7 +54,7 @@ async function inspectWeiboVideo(
 
   const statusUrl = new URL('https://weibo.com/ajax/statuses/show');
   statusUrl.searchParams.set('id', statusId);
-  const status = await requestWeiboJson(statusUrl, signal, resolveDns, requestPinnedHttp, {
+  const status = await requestWeiboJson(statusUrl, signal, dependencies, visitorSession, {
     headers: { referer: 'https://weibo.com/' },
     method: 'GET',
   });
@@ -54,25 +64,26 @@ async function inspectWeiboVideo(
 async function requestWeiboJson(
   url: URL,
   signal: AbortSignal,
-  resolveDns: ExternalServices['resolveDns'],
-  requestPinnedHttp: ExternalServices['requestPinnedHttp'],
+  dependencies: WeiboInspectorDependencies,
+  visitorSession: WeiboVisitorSession,
   options: Pick<PinnedHttpRequest, 'body' | 'headers' | 'method'>,
 ): Promise<Record<string, unknown>> {
-  const addresses = await resolveDns(url.hostname);
-  if (addresses.length === 0 || addresses.some(({ address }) => !isPublicAddress(address))) {
-    throw new VideoInspectionError('upstream_failure');
-  }
-
-  const response = await requestPinnedHttp({
-    ...options,
-    approvedAddresses: addresses,
-    signal,
-    url,
-  });
-  if (response.statusCode >= 300 && response.statusCode < 400) {
-    if (response.location?.includes('passport.weibo.com')) {
+  let response = await requestWeibo(url, signal, dependencies, visitorSession.cookie, options);
+  if (isWeiboVisitorRedirect(response.location, url)) {
+    if (visitorSession.cookie) throw new VideoInspectionError('login_required');
+    visitorSession.cookie = await createVisitorCookie(
+      new URL(response.location!, url),
+      url,
+      signal,
+      dependencies,
+    );
+    response = await requestWeibo(url, signal, dependencies, visitorSession.cookie, options);
+    if (isWeiboVisitorRedirect(response.location, url)) {
       throw new VideoInspectionError('login_required');
     }
+  }
+
+  if (response.statusCode >= 300 && response.statusCode < 400) {
     throw new VideoInspectionError('upstream_failure');
   }
   if (response.statusCode === 401 || response.statusCode === 403) {
@@ -86,6 +97,115 @@ async function requestWeiboJson(
     return readRecord(JSON.parse(response.body)) ?? {};
   } catch {
     throw new VideoInspectionError('upstream_failure');
+  }
+}
+
+async function requestWeibo(
+  url: URL,
+  signal: AbortSignal,
+  dependencies: WeiboInspectorDependencies,
+  visitorCookie: string | undefined,
+  options: Pick<PinnedHttpRequest, 'body' | 'headers' | 'method'>,
+) {
+  let addresses;
+  try {
+    addresses = await resolvePublicAddresses(dependencies.resolveDns, url.hostname);
+  } catch (error) {
+    if (error instanceof SafeDnsError && error.failure === 'unsafe_address') {
+      throw new VideoInspectionError('unsafe_address');
+    }
+    throw new VideoInspectionError('upstream_failure');
+  }
+
+  return dependencies.requestPinnedHttp({
+    ...options,
+    approvedAddresses: addresses,
+    headers: visitorCookie ? { ...options.headers, cookie: visitorCookie } : options.headers,
+    signal,
+    url,
+  });
+}
+
+async function createVisitorCookie(
+  visitorUrl: URL,
+  returnUrl: URL,
+  signal: AbortSignal,
+  dependencies: WeiboInspectorDependencies,
+): Promise<string> {
+  const visitorPage = await requestWeibo(visitorUrl, signal, dependencies, undefined, {
+    method: 'GET',
+  });
+  if (visitorPage.statusCode !== 200 || !visitorPage.body) {
+    throw new VideoInspectionError('upstream_failure');
+  }
+
+  const requestId = visitorPage.body.match(/var request_id = "([A-Za-z0-9_-]+)"/)?.[1];
+  const version =
+    visitorPage.body.match(/genvisitor2', 'cb=visitor_gray_callback&ver=(\d+)/)?.[1] ??
+    visitorPage.body.match(/var version = "(\d+)"/)?.[1];
+  if (!requestId || !version) throw new VideoInspectionError('upstream_failure');
+
+  const generateUrl = new URL('/visitor/genvisitor2', visitorUrl);
+  const body = new URLSearchParams({
+    cb: 'visitor_gray_callback',
+    from: 'weibo',
+    request_id: requestId,
+    return_url: returnUrl.href,
+    rid: String(Date.now()),
+    tid: '',
+    ver: version,
+    webdriver: 'undefined',
+  }).toString();
+  const generated = await requestWeibo(generateUrl, signal, dependencies, undefined, {
+    body,
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      referer: visitorUrl.href,
+    },
+    method: 'POST',
+  });
+  if (generated.statusCode !== 200 || !generated.body) {
+    throw new VideoInspectionError('upstream_failure');
+  }
+
+  const jsonStart = generated.body.indexOf('{');
+  const jsonEnd = generated.body.lastIndexOf('}');
+  if (jsonStart < 0 || jsonEnd <= jsonStart) {
+    throw new VideoInspectionError('upstream_failure');
+  }
+
+  try {
+    const payload = readRecord(JSON.parse(generated.body.slice(jsonStart, jsonEnd + 1)));
+    const data = readRecord(payload?.data);
+    const sub = readString(data?.sub);
+    const subp = readString(data?.subp);
+    if (
+      readNumber(payload?.retcode) !== 20_000_000 ||
+      !sub?.match(/^[A-Za-z0-9_-]+$/) ||
+      !subp?.match(/^[A-Za-z0-9_-]+$/)
+    ) {
+      throw new VideoInspectionError('upstream_failure');
+    }
+    return `SUB=${sub}; SUBP=${subp}`;
+  } catch {
+    throw new VideoInspectionError('upstream_failure');
+  }
+}
+
+export function isWeiboVisitorRedirect(location: string | undefined, baseUrl: URL): boolean {
+  if (!location) return false;
+  try {
+    const url = new URL(location, baseUrl);
+    return (
+      url.protocol === 'https:' &&
+      url.username === '' &&
+      url.password === '' &&
+      url.port === '' &&
+      VISITOR_HOSTS.has(url.hostname.toLowerCase()) &&
+      url.pathname === '/visitor/visitor'
+    );
+  } catch {
+    return false;
   }
 }
 

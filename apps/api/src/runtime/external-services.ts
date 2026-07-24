@@ -60,7 +60,8 @@ export interface VideoInspectionRequest {
   url: URL;
 }
 
-export type VideoInspectionFailure = 'login_required' | 'private_video' | 'upstream_failure';
+export type VideoInspectionFailure =
+  'login_required' | 'private_video' | 'unsafe_address' | 'upstream_failure';
 
 export class VideoInspectionError extends Error {
   constructor(readonly failure: VideoInspectionFailure) {
@@ -78,18 +79,18 @@ export interface ExternalServices {
   runMerge: (request: MergeRequest) => Promise<ProcessResult>;
 }
 
-async function unavailable(): Promise<never> {
+export async function unavailableExternalOperation(): Promise<never> {
   throw new Error('External operation is not configured');
 }
 
 export function createFailClosedExternalServices(): ExternalServices {
   return {
-    inspectVideo: unavailable,
+    inspectVideo: unavailableExternalOperation,
     now: Date.now,
-    requestPinnedHttp: unavailable,
-    resolveDns: unavailable,
-    runDownload: unavailable,
-    runMerge: unavailable,
+    requestPinnedHttp: unavailableExternalOperation,
+    resolveDns: unavailableExternalOperation,
+    runDownload: unavailableExternalOperation,
+    runMerge: unavailableExternalOperation,
   };
 }
 

@@ -4,7 +4,9 @@ RUN corepack enable && corepack prepare pnpm@10.15.1 --activate
 
 WORKDIR /app
 COPY . .
-RUN pnpm install --frozen-lockfile && pnpm --filter @ifnet/web build
+RUN pnpm install --frozen-lockfile \
+  && pnpm --filter @ifnet/contracts build \
+  && pnpm --filter @ifnet/web build
 
 FROM nginx:1.29-alpine
 

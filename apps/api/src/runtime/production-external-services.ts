@@ -8,6 +8,7 @@ import type {
   PinnedHttpRequest,
   PinnedHttpResponse,
 } from './external-services.js';
+import { unavailableExternalOperation } from './external-services.js';
 import { createWeiboInspector } from './weibo-inspector.js';
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -22,12 +23,12 @@ export function createProductionExternalServices(): ExternalServices {
   const requestPinnedHttp = (request: PinnedHttpRequest) => sendPinnedHttpRequest(request);
 
   return {
-    inspectVideo: createWeiboInspector(resolveDns, requestPinnedHttp),
+    inspectVideo: createWeiboInspector({ requestPinnedHttp, resolveDns }),
     now: Date.now,
     requestPinnedHttp,
     resolveDns,
-    runDownload: unavailable,
-    runMerge: unavailable,
+    runDownload: unavailableExternalOperation,
+    runMerge: unavailableExternalOperation,
   };
 }
 
@@ -45,7 +46,14 @@ async function sendPinnedHttpRequest(request: PinnedHttpRequest): Promise<Pinned
             'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126 Safari/537.36',
           ...request.headers,
         },
-        lookup: (_hostname, _options, callback) => {
+        lookup: (_hostname, options, callback) => {
+          if (options.all) {
+            callback(
+              null,
+              request.approvedAddresses.map(({ address, family }) => ({ address, family })),
+            );
+            return;
+          }
           callback(null, approved.address, approved.family);
         },
         method: request.method ?? 'HEAD',
@@ -76,8 +84,4 @@ async function sendPinnedHttpRequest(request: PinnedHttpRequest): Promise<Pinned
     if (request.body) outgoing.write(request.body);
     outgoing.end();
   });
-}
-
-async function unavailable(): Promise<never> {
-  throw new Error('External operation is not configured');
 }

@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { buildApp } from '../src/app.js';
-import type { ExternalServices, PinnedHttpRequest } from '../src/runtime/external-services.js';
-import { VideoInspectionError } from '../src/runtime/external-services.js';
+import type {
+  ExternalServices,
+  PinnedHttpRequest,
+  PinnedHttpResponse,
+} from '../src/runtime/external-services.js';
+import { createWeiboInspector } from '../src/runtime/weibo-inspector.js';
 
 const apps: Array<ReturnType<typeof buildApp>> = [];
 
@@ -48,9 +52,131 @@ function createApp(overrides: Partial<ExternalServices> = {}) {
   return { app, externalServices };
 }
 
+interface UpstreamFormat {
+  height: number;
+  label: string;
+  mime?: string;
+  size: number | null;
+  url: string;
+  width: number;
+}
+
+interface WeiboUpstreamOptions {
+  durationSeconds?: number;
+  formats?: readonly UpstreamFormat[];
+  requiresVisitorSession?: boolean;
+  redirect?: (url: URL) => { location: string; statusCode: number } | undefined;
+  statusResponse?: PinnedHttpResponse;
+  title?: string;
+}
+
+function createWeiboUpstream(options: WeiboUpstreamOptions = {}) {
+  const formats =
+    options.formats ??
+    ([
+      {
+        height: 1080,
+        label: 'mp4-1080p',
+        mime: 'video/mp4',
+        size: 120 * 1024 * 1024,
+        url: 'https://f.video.weibocdn.com/video.mp4',
+        width: 1920,
+      },
+    ] satisfies readonly UpstreamFormat[]);
+
+  return vi.fn(async (request: PinnedHttpRequest) => {
+    const visitorLocation =
+      'https://passport.weibo.com/visitor/visitor?entry=krvideo&url=https%3A%2F%2Fweibo.com%2Ftv%2Fshow';
+    if (request.url.hostname === 'passport.weibo.com') {
+      if (request.method === 'GET' && request.url.pathname === '/visitor/visitor') {
+        return {
+          body: '<script>var request_id = "visitor-request"; var version = "20250916";</script>',
+          statusCode: 200,
+        };
+      }
+      if (request.method === 'POST' && request.url.pathname === '/visitor/genvisitor2') {
+        return {
+          body: 'window.visitor_gray_callback && visitor_gray_callback({"retcode":20000000,"data":{"sub":"visitor-sub","subp":"visitor-subp"}});',
+          statusCode: 200,
+        };
+      }
+    }
+    if ((request.method ?? 'HEAD') === 'HEAD') {
+      if (options.requiresVisitorSession && request.url.hostname === 'weibo.com') {
+        return { location: visitorLocation, statusCode: 302 };
+      }
+      return options.redirect?.(request.url) ?? { statusCode: 200 };
+    }
+    if (request.method === 'POST' && request.url.pathname === '/tv/api/component') {
+      if (options.requiresVisitorSession && !request.headers?.cookie) {
+        return { location: visitorLocation, statusCode: 302 };
+      }
+      return {
+        body: JSON.stringify({
+          data: { Component_Play_Playinfo: { mid: '5054085358092320' } },
+        }),
+        statusCode: 200,
+      };
+    }
+    if (request.method === 'GET' && request.url.pathname === '/ajax/statuses/show') {
+      if (options.statusResponse) return options.statusResponse;
+      if (options.requiresVisitorSession && !request.headers?.cookie) {
+        return { location: visitorLocation, statusCode: 302 };
+      }
+      if (request.url.searchParams.get('id') !== '5054085358092320') {
+        return { statusCode: 404 };
+      }
+      return {
+        body: JSON.stringify({
+          id: '5054085358092320',
+          page_info: {
+            media_info: {
+              duration: options.durationSeconds ?? 95,
+              playback_list: formats.map((format) => ({
+                play_info: {
+                  height: format.height,
+                  label: format.label,
+                  mime: format.mime ?? 'video/mp4',
+                  size: format.size,
+                  url: format.url,
+                  width: format.width,
+                },
+              })),
+              video_title: options.title ?? '测试视频',
+            },
+            page_pic: 'https://wx1.sinaimg.cn/cover.jpg',
+          },
+        }),
+        statusCode: 200,
+      };
+    }
+    return { statusCode: 404 };
+  });
+}
+
+function createInspectorApp(
+  options: {
+    resolveDns?: ExternalServices['resolveDns'];
+    upstream?: ReturnType<typeof createWeiboUpstream>;
+  } = {},
+) {
+  const resolveDns =
+    options.resolveDns ?? vi.fn(async () => [{ address: '8.8.8.8', family: 4 as const }]);
+  const requestPinnedHttp = options.upstream ?? createWeiboUpstream();
+  return {
+    ...createApp({
+      inspectVideo: createWeiboInspector({ requestPinnedHttp, resolveDns }),
+      requestPinnedHttp,
+      resolveDns,
+    }),
+    requestPinnedHttp,
+    resolveDns,
+  };
+}
+
 describe('video preview HTTP API', () => {
   it('previews a public standard Weibo video URL', async () => {
-    const { app } = createApp();
+    const { app } = createInspectorApp();
 
     const response = await app.inject({
       method: 'POST',
@@ -75,6 +201,25 @@ describe('video preview HTTP API', () => {
     expect(response.body).not.toContain('f.video.weibocdn.com');
   });
 
+  it('creates an anonymous visitor session when Weibo redirects public metadata requests', async () => {
+    const upstream = createWeiboUpstream({ requiresVisitorSession: true });
+    const { app } = createInspectorApp({ upstream });
+
+    const response = await app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+      url: '/api/previews',
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ title: '测试视频' });
+    const requestsWithCookie = upstream.mock.calls
+      .map(([request]) => request)
+      .filter((request) => request.headers?.cookie);
+    expect(requestsWithCookie.length).toBeGreaterThan(0);
+    expect(requestsWithCookie.every((request) => request.url.hostname === 'weibo.com')).toBe(true);
+  });
+
   it('revalidates every redirect and pins each request to its approved DNS result', async () => {
     const resolveDns = vi.fn(async (hostname: string) => {
       const addresses: Record<string, string> = {
@@ -84,35 +229,22 @@ describe('video preview HTTP API', () => {
       };
       return [{ address: addresses[hostname] ?? '9.9.9.9', family: 4 as const }];
     });
-    const requestPinnedHttp = vi.fn(async ({ url }: PinnedHttpRequest) => {
-      if (url.hostname === 't.cn') {
-        return { location: 'https://www.weibo.com/redirect/first', statusCode: 302 };
-      }
-      if (url.pathname === '/redirect/first') {
-        return {
-          location: 'https://weibo.com/tv/show/1034:5054085358092320',
-          statusCode: 301,
-        };
-      }
-      return { statusCode: 200 };
-    });
-    const inspectVideo = vi.fn(async () => ({
-      durationSeconds: 95,
-      formats: [
-        {
-          container: 'mp4',
-          estimatedBytes: 1,
-          formatId: 'mp4',
-          height: 720,
-          mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
-          width: 1280,
-        },
-      ],
-      thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
+    const upstream = createWeiboUpstream({
+      redirect: (url) => {
+        if (url.hostname === 't.cn') {
+          return { location: 'https://www.weibo.com/redirect/first', statusCode: 302 };
+        }
+        if (url.pathname === '/redirect/first') {
+          return {
+            location: 'https://weibo.com/tv/show/1034:5054085358092320',
+            statusCode: 301,
+          };
+        }
+        return undefined;
+      },
       title: '短链接视频',
-      videoId: '5054085358092320',
-    }));
-    const { app } = createApp({ inspectVideo, requestPinnedHttp, resolveDns });
+    });
+    const { app, requestPinnedHttp } = createInspectorApp({ resolveDns, upstream });
 
     const response = await app.inject({
       method: 'POST',
@@ -125,18 +257,17 @@ describe('video preview HTTP API', () => {
       't.cn',
       'www.weibo.com',
       'weibo.com',
+      'weibo.com',
+      'weibo.com',
     ]);
     expect(requestPinnedHttp.mock.calls.map(([request]) => request.approvedAddresses)).toEqual([
       [{ address: '8.8.8.8', family: 4 }],
       [{ address: '8.8.4.4', family: 4 }],
       [{ address: '1.1.1.1', family: 4 }],
+      [{ address: '1.1.1.1', family: 4 }],
+      [{ address: '1.1.1.1', family: 4 }],
     ]);
-    expect(inspectVideo).toHaveBeenCalledWith(
-      expect.objectContaining({
-        approvedAddresses: [{ address: '1.1.1.1', family: 4 }],
-        url: new URL('https://weibo.com/tv/show/1034:5054085358092320'),
-      }),
-    );
+    expect(response.json()).toMatchObject({ title: '短链接视频' });
   });
 
   it('rejects a redirect resolving to a private address before connecting to it', async () => {
@@ -166,40 +297,55 @@ describe('video preview HTTP API', () => {
     expect(requestPinnedHttp).toHaveBeenCalledTimes(1);
   });
 
+  it('rejects DNS rebinding before the inspector metadata request connects', async () => {
+    const resolveDns = vi
+      .fn()
+      .mockResolvedValueOnce([{ address: '8.8.8.8', family: 4 }])
+      .mockResolvedValueOnce([{ address: '127.0.0.1', family: 4 }]);
+    const { app, requestPinnedHttp } = createInspectorApp({ resolveDns });
+
+    const response = await app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+      url: '/api/previews',
+    });
+
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({
+      error: { code: 'UNSAFE_ADDRESS', message: '该地址未通过安全检查。' },
+    });
+    expect(requestPinnedHttp).toHaveBeenCalledTimes(1);
+  });
+
   it('falls back to the highest MP4 format whose known size is at most 500 MB', async () => {
-    const { app } = createApp({
-      inspectVideo: vi.fn(async () => ({
+    const { app } = createInspectorApp({
+      upstream: createWeiboUpstream({
         durationSeconds: 120,
         formats: [
           {
-            container: 'mp4' as const,
-            estimatedBytes: 620 * 1024 * 1024,
-            formatId: '2160p',
             height: 2160,
-            mediaUrl: 'https://f.video.weibocdn.com/playback?id=high',
+            label: '2160p',
+            size: 620 * 1024 * 1024,
+            url: 'https://f.video.weibocdn.com/playback?id=high',
             width: 3840,
           },
           {
-            container: 'mp4' as const,
-            estimatedBytes: 480 * 1024 * 1024,
-            formatId: '1080p',
             height: 1080,
-            mediaUrl: 'https://f.video.weibocdn.com/playback?id=medium',
+            label: '1080p',
+            size: 480 * 1024 * 1024,
+            url: 'https://f.video.weibocdn.com/playback?id=medium',
             width: 1920,
           },
           {
-            container: 'mp4' as const,
-            estimatedBytes: 180 * 1024 * 1024,
-            formatId: '720p',
             height: 720,
-            mediaUrl: 'https://f.video.weibocdn.com/playback?id=low',
+            label: '720p',
+            size: 180 * 1024 * 1024,
+            url: 'https://f.video.weibocdn.com/playback?id=low',
             width: 1280,
           },
         ],
-        thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
         title: '格式降档',
-        videoId: '5054085358092320',
-      })),
+      }),
     });
 
     const response = await app.inject({
@@ -218,23 +364,20 @@ describe('video preview HTTP API', () => {
   });
 
   it('rejects the preview when every known MP4 format exceeds 500 MB', async () => {
-    const { app } = createApp({
-      inspectVideo: vi.fn(async () => ({
+    const { app } = createInspectorApp({
+      upstream: createWeiboUpstream({
         durationSeconds: 120,
         formats: [
           {
-            container: 'mp4' as const,
-            estimatedBytes: 501 * 1024 * 1024,
-            formatId: '720p',
             height: 720,
-            mediaUrl: 'https://f.video.weibocdn.com/playback?id=low',
+            label: '720p',
+            size: 501 * 1024 * 1024,
+            url: 'https://f.video.weibocdn.com/playback?id=low',
             width: 1280,
           },
         ],
-        thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
         title: '超大视频',
-        videoId: '5054085358092320',
-      })),
+      }),
     });
 
     const response = await app.inject({
@@ -253,23 +396,20 @@ describe('video preview HTTP API', () => {
   });
 
   it('allows the highest MP4 format with unknown size and marks runtime validation', async () => {
-    const { app } = createApp({
-      inspectVideo: vi.fn(async () => ({
+    const { app } = createInspectorApp({
+      upstream: createWeiboUpstream({
         durationSeconds: 120,
         formats: [
           {
-            container: 'mp4' as const,
-            estimatedBytes: null,
-            formatId: '1080p-unknown',
             height: 1080,
-            mediaUrl: 'https://f.video.weibocdn.com/playback?id=unknown',
+            label: '1080p-unknown',
+            size: null,
+            url: 'https://f.video.weibocdn.com/playback?id=unknown',
             width: 1920,
           },
         ],
-        thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
         title: '未知大小',
-        videoId: '5054085358092320',
-      })),
+      }),
     });
 
     const response = await app.inject({
@@ -363,10 +503,16 @@ describe('video preview HTTP API', () => {
     ['private_video', 'PRIVATE_VIDEO'],
     ['upstream_failure', 'UPSTREAM_FAILURE'],
   ] as const)('maps %s inspection failures to %s', async (failure, code) => {
-    const { app } = createApp({
-      inspectVideo: vi.fn(async () => {
-        throw new VideoInspectionError(failure);
-      }),
+    const statusResponse: Record<typeof failure, PinnedHttpResponse> = {
+      login_required: {
+        location: 'https://passport.weibo.com/visitor/visitor',
+        statusCode: 302,
+      },
+      private_video: { statusCode: 403 },
+      upstream_failure: { statusCode: 502 },
+    };
+    const { app } = createInspectorApp({
+      upstream: createWeiboUpstream({ statusResponse: statusResponse[failure] }),
     });
 
     const response = await app.inject({
@@ -380,7 +526,7 @@ describe('video preview HTTP API', () => {
   });
 
   it('accepts the standard video.weibo.com URL shape', async () => {
-    const { app } = createApp();
+    const { app } = createInspectorApp();
 
     const response = await app.inject({
       method: 'POST',

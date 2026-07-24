@@ -1,5 +1,7 @@
 import { isIP } from 'node:net';
 
+import type { DnsAddress, ExternalServices } from './external-services.js';
+
 const GLOBAL_UNICAST_IPV6 = toIpv6Range('2000::', 3);
 const SPECIAL_USE_IPV6_RANGES = [
   toIpv6Range('2001::', 23),
@@ -9,7 +11,32 @@ const SPECIAL_USE_IPV6_RANGES = [
   toIpv6Range('3fff::', 20),
 ];
 
-export function isPublicAddress(address: string): boolean {
+export class SafeDnsError extends Error {
+  constructor(readonly failure: 'lookup_failed' | 'unsafe_address') {
+    super(failure);
+    this.name = 'SafeDnsError';
+  }
+}
+
+export async function resolvePublicAddresses(
+  resolveDns: ExternalServices['resolveDns'],
+  hostname: string,
+): Promise<readonly DnsAddress[]> {
+  let addresses: readonly DnsAddress[];
+  try {
+    addresses = await resolveDns(hostname);
+  } catch {
+    throw new SafeDnsError('lookup_failed');
+  }
+
+  if (addresses.length === 0) throw new SafeDnsError('lookup_failed');
+  if (addresses.some(({ address }) => !isPublicAddress(address))) {
+    throw new SafeDnsError('unsafe_address');
+  }
+  return addresses;
+}
+
+function isPublicAddress(address: string): boolean {
   const version = isIP(address);
   if (version === 4) return isPublicIpv4(address);
   if (version === 6) return isPublicIpv6(address);

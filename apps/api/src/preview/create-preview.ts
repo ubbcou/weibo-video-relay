@@ -9,7 +9,8 @@ import {
   type ExternalServices,
   type VideoFormat,
 } from '../runtime/external-services.js';
-import { isPublicAddress } from './network-safety.js';
+import { resolvePublicAddresses, SafeDnsError } from '../runtime/safe-dns.js';
+import { isWeiboVisitorRedirect } from '../runtime/weibo-inspector.js';
 
 const MAX_BYTES = 500 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
@@ -157,6 +158,9 @@ async function followRedirects(
     }
 
     if (!response.location) throw new PreviewError('UPSTREAM_FAILURE', 502);
+    if (isWeiboVisitorRedirect(response.location, currentUrl)) {
+      return { addresses, finalUrl: currentUrl };
+    }
     if (redirectCount >= MAX_REDIRECTS) {
       throw new PreviewError('TOO_MANY_REDIRECTS', 400);
     }
@@ -169,18 +173,14 @@ async function resolveSafeAddresses(
   externalServices: ExternalServices,
   hostname: string,
 ): Promise<readonly DnsAddress[]> {
-  let addresses: readonly DnsAddress[];
   try {
-    addresses = await externalServices.resolveDns(hostname);
-  } catch {
+    return await resolvePublicAddresses(externalServices.resolveDns, hostname);
+  } catch (error) {
+    if (error instanceof SafeDnsError && error.failure === 'unsafe_address') {
+      throw new PreviewError('UNSAFE_ADDRESS', 403);
+    }
     throw new PreviewError('UPSTREAM_FAILURE', 502);
   }
-
-  if (addresses.length === 0) throw new PreviewError('UPSTREAM_FAILURE', 502);
-  if (addresses.some((entry) => !isPublicAddress(entry.address))) {
-    throw new PreviewError('UNSAFE_ADDRESS', 403);
-  }
-  return addresses;
 }
 
 function extractVideoId(url: URL): string {
@@ -210,6 +210,7 @@ async function inspectVideo(
     if (error instanceof VideoInspectionError) {
       if (error.failure === 'login_required') throw new PreviewError('LOGIN_REQUIRED', 422);
       if (error.failure === 'private_video') throw new PreviewError('PRIVATE_VIDEO', 422);
+      if (error.failure === 'unsafe_address') throw new PreviewError('UNSAFE_ADDRESS', 403);
     }
     throw new PreviewError('UPSTREAM_FAILURE', 502);
   }
