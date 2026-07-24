@@ -5,11 +5,15 @@ export interface DnsAddress {
 
 export interface RedirectRequest {
   approvedAddresses: readonly DnsAddress[];
+  body?: string;
+  headers?: Readonly<Record<string, string>>;
+  method?: 'GET' | 'HEAD' | 'POST';
   signal: AbortSignal;
   url: URL;
 }
 
 export interface RedirectResponse {
+  body?: string;
   location?: string;
   statusCode: number;
 }
@@ -33,7 +37,40 @@ export interface ProcessResult {
   exitCode: number;
 }
 
+export interface VideoFormat {
+  container: string;
+  estimatedBytes: number | null;
+  formatId: string;
+  height: number;
+  mediaUrl: string;
+  width: number;
+}
+
+export interface VideoInspection {
+  durationSeconds: number;
+  formats: readonly VideoFormat[];
+  thumbnailUrl: string;
+  title: string;
+  videoId: string;
+}
+
+export interface VideoInspectionRequest {
+  approvedAddresses: readonly DnsAddress[];
+  signal: AbortSignal;
+  url: URL;
+}
+
+export type VideoInspectionFailure = 'login_required' | 'private_video' | 'upstream_failure';
+
+export class VideoInspectionError extends Error {
+  constructor(readonly failure: VideoInspectionFailure) {
+    super(failure);
+    this.name = 'VideoInspectionError';
+  }
+}
+
 export interface ExternalServices {
+  inspectVideo: (request: VideoInspectionRequest) => Promise<VideoInspection>;
   now: () => number;
   requestRedirect: (request: RedirectRequest) => Promise<RedirectResponse>;
   resolveDns: (hostname: string) => Promise<readonly DnsAddress[]>;
@@ -47,6 +84,7 @@ async function unavailable(): Promise<never> {
 
 export function createFailClosedExternalServices(): ExternalServices {
   return {
+    inspectVideo: unavailable,
     now: Date.now,
     requestRedirect: unavailable,
     resolveDns: unavailable,

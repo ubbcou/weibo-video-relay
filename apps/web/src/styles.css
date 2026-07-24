@@ -1,6 +1,6 @@
 :root {
   color: #10232b;
-  background: #edf2f0;
+  background: #e8efed;
   font-family: 'PingFang SC', 'Microsoft YaHei', sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -14,16 +14,23 @@ body {
   margin: 0;
   min-width: 320px;
   min-height: 100vh;
-  background: linear-gradient(rgba(16, 35, 43, 0.045) 1px, transparent 1px), #edf2f0;
-  background-size: 100% 48px;
+  background:
+    linear-gradient(90deg, transparent 49.9%, rgba(16, 35, 43, 0.035) 50%, transparent 50.1%),
+    #e8efed;
+  background-size: 72px 100%;
 }
 
 a {
   color: inherit;
 }
 
+button,
+input {
+  font: inherit;
+}
+
 .page-shell {
-  width: min(1180px, calc(100% - 48px));
+  width: min(1240px, calc(100% - 48px));
   min-height: 100vh;
   margin: 0 auto;
   padding: 28px 0 24px;
@@ -32,18 +39,17 @@ a {
 .masthead,
 footer {
   display: flex;
+  min-height: 64px;
   align-items: center;
   justify-content: space-between;
   border-top: 1px solid #aebfba;
   border-bottom: 1px solid #aebfba;
-  min-height: 64px;
 }
 
 .brand {
   display: inline-flex;
   gap: 12px;
   align-items: center;
-  color: #10232b;
   font-family: 'Avenir Next', 'PingFang SC', sans-serif;
   font-weight: 650;
   letter-spacing: -0.02em;
@@ -66,8 +72,9 @@ footer {
 
 .build-label,
 .eyebrow,
-.rail-heading,
-.station-index,
+.ticket-id,
+.ticket-status,
+.safety-rail,
 footer span {
   font-family: 'SFMono-Regular', Consolas, monospace;
   font-size: 11px;
@@ -79,140 +86,296 @@ footer span {
   color: #4a7080;
 }
 
-.hero {
+.preview-workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(250px, 360px);
-  column-gap: clamp(40px, 8vw, 120px);
-  padding: clamp(80px, 12vw, 154px) 0 clamp(72px, 10vw, 126px);
+  grid-template-columns: minmax(0, 0.92fr) minmax(400px, 1.08fr);
+  gap: clamp(48px, 8vw, 112px);
+  min-height: 650px;
+  align-items: center;
+  padding: clamp(64px, 9vw, 120px) 0;
 }
 
 .eyebrow {
-  grid-column: 1 / -1;
-  margin: 0 0 28px;
+  margin: 0 0 24px;
   color: #d9512c;
 }
 
 h1 {
   margin: 0;
-  font-family: 'Avenir Next', 'PingFang SC', sans-serif;
-  font-size: clamp(48px, 7.5vw, 104px);
-  font-weight: 520;
-  line-height: 0.98;
-  letter-spacing: -0.065em;
+  font-family: 'Avenir Next Condensed', 'PingFang SC', sans-serif;
+  font-size: clamp(64px, 8vw, 112px);
+  font-weight: 500;
+  line-height: 0.86;
+  letter-spacing: -0.07em;
 }
 
 h1 span {
   display: block;
-  margin-left: clamp(16px, 8vw, 112px);
+  margin-top: 14px;
   color: #4a7080;
 }
 
 .hero-copy {
-  align-self: end;
-  max-width: 32ch;
-  margin: 0 0 30px;
+  max-width: 37ch;
+  margin: 38px 0 0;
   color: #39505a;
-  font-size: 16px;
-  line-height: 1.9;
+  font-size: 15px;
+  line-height: 1.85;
 }
 
-.hero-actions {
-  grid-column: 2;
-  align-self: start;
+.url-form {
+  margin-top: 42px;
 }
 
-.hero-actions .ant-btn {
-  min-width: 168px;
+.url-form label {
+  display: block;
+  margin-bottom: 10px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.url-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+}
+
+.url-controls .ant-input {
+  height: 44px;
+  border-color: #829893;
+  background: rgba(248, 250, 246, 0.74);
+  box-shadow: none;
+}
+
+.url-controls .ant-input:focus {
+  border-color: #d9512c;
+  box-shadow: 0 0 0 3px rgba(217, 81, 44, 0.12);
+}
+
+.url-controls .ant-btn {
+  height: 44px;
+  padding-inline: 22px;
   box-shadow: none;
   font-weight: 650;
 }
 
-.hero-actions p {
-  max-width: 29ch;
-  margin: 16px 0 0;
+.form-hint {
+  margin: 10px 0 0;
   color: #687b82;
   font-size: 12px;
-  line-height: 1.7;
 }
 
-.transfer-rail {
-  border: 1px solid #aebfba;
-  background: rgba(248, 250, 246, 0.64);
+.preview-error {
+  margin-top: 24px;
+  border-color: rgba(172, 54, 43, 0.25);
+  background: rgba(255, 241, 238, 0.72);
 }
 
-.rail-heading {
-  display: flex;
-  justify-content: space-between;
-  padding: 18px 22px;
-  border-bottom: 1px solid #aebfba;
-}
-
-.rail-heading p {
-  margin: 0;
-  font: inherit;
-}
-
-.rail-heading span {
-  color: #d9512c;
-}
-
-.transfer-rail ol {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.transfer-rail li {
+.ticket-stage {
   position: relative;
-  display: grid;
-  grid-template-columns: 40px 1fr;
-  gap: 14px;
-  min-height: 136px;
-  padding: 28px 22px;
+  min-height: 500px;
+  border: 1px solid #829893;
+  background: rgba(248, 250, 246, 0.7);
+  box-shadow: 18px 18px 0 rgba(74, 112, 128, 0.11);
 }
 
-.transfer-rail li + li {
-  border-left: 1px solid #aebfba;
-}
-
-.transfer-rail li::after {
+.ticket-stage::before,
+.ticket-stage::after {
   position: absolute;
-  top: 45px;
-  right: -5px;
-  z-index: 1;
-  width: 9px;
-  height: 9px;
-  border: 2px solid #edf2f0;
+  left: -10px;
+  z-index: 2;
+  width: 18px;
+  height: 18px;
+  border: 1px solid #829893;
   border-radius: 50%;
-  background: #d9512c;
+  background: #e8efed;
   content: '';
 }
 
-.transfer-rail li:last-child::after {
-  display: none;
+.ticket-stage::before {
+  top: 31%;
 }
 
-.station-index {
+.ticket-stage::after {
+  bottom: 31%;
+}
+
+.empty-ticket,
+.loading-ticket {
+  display: flex;
+  min-height: 498px;
+  align-items: center;
+  flex-direction: column;
+  justify-content: center;
+  padding: 42px;
+  text-align: center;
+}
+
+.signal-disc {
+  display: grid;
+  width: 132px;
+  height: 132px;
+  place-items: center;
+  margin-bottom: 34px;
+  border: 1px solid #829893;
+  border-radius: 50%;
+  background: repeating-radial-gradient(
+    circle,
+    transparent 0 12px,
+    rgba(74, 112, 128, 0.12) 13px 14px
+  );
+}
+
+.signal-disc span {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #d9512c;
+  box-shadow: 0 0 0 8px rgba(217, 81, 44, 0.12);
+}
+
+.is-failed .signal-disc span {
+  background: #9f342b;
+}
+
+.empty-ticket p,
+.loading-ticket p {
+  margin: 0 0 12px;
   color: #d9512c;
+  font:
+    600 11px/1 'SFMono-Regular',
+    Consolas,
+    monospace;
+  letter-spacing: 0.1em;
 }
 
-.transfer-rail strong {
+.empty-ticket strong {
   font-family: 'Avenir Next', 'PingFang SC', sans-serif;
-  font-size: 26px;
+  font-size: 22px;
   font-weight: 560;
-  letter-spacing: -0.035em;
 }
 
-.transfer-rail li p {
-  margin: 10px 0 0;
+.empty-ticket > span,
+.loading-ticket > span {
+  margin-top: 12px;
   color: #687b82;
-  font-size: 13px;
+  font-size: 12px;
+}
+
+.loading-ticket .ant-spin {
+  margin-bottom: 30px;
+}
+
+.preview-ticket img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  background: #cbd7d3;
+}
+
+.ticket-status {
+  display: flex;
+  min-height: 46px;
+  align-items: center;
+  gap: 9px;
+  padding: 0 18px;
+  border-bottom: 1px solid #aebfba;
+  color: #395f4b;
+}
+
+.ticket-status > span:last-child {
+  margin-left: auto;
+  color: #687b82;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3e7d5e;
+}
+
+.ticket-copy {
+  padding: 28px 30px 30px;
+}
+
+.ticket-id {
+  margin: 0 0 12px;
+  color: #d9512c;
+  overflow-wrap: anywhere;
+}
+
+.ticket-copy h2 {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  font-family: 'Avenir Next', 'PingFang SC', sans-serif;
+  font-size: clamp(22px, 2.4vw, 34px);
+  font-weight: 560;
+  line-height: 1.3;
+  letter-spacing: -0.035em;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.ticket-copy dl {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  margin: 28px 0 0;
+  border-top: 1px solid #aebfba;
+  border-bottom: 1px solid #aebfba;
+}
+
+.ticket-copy dl div {
+  padding: 18px 8px 18px 0;
+}
+
+.ticket-copy dl div + div {
+  padding-left: 16px;
+  border-left: 1px solid #aebfba;
+}
+
+.ticket-copy dt {
+  margin-bottom: 7px;
+  color: #687b82;
+  font-size: 11px;
+}
+
+.ticket-copy dd {
+  margin: 0;
+  font:
+    600 15px/1.2 'SFMono-Regular',
+    Consolas,
+    monospace;
+}
+
+.runtime-note {
+  margin: 16px 0 0;
+  color: #9b4d27;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.safety-rail {
+  display: grid;
+  grid-template-columns: repeat(3, auto) 1fr;
+  gap: 28px;
+  align-items: center;
+  min-height: 64px;
+  padding: 0 20px;
+  border: 1px solid #aebfba;
+  color: #4a7080;
+}
+
+.safety-rail strong {
+  justify-self: end;
+  color: #d9512c;
+  font-weight: 600;
 }
 
 footer {
-  margin-top: 64px;
+  margin-top: 48px;
   color: #687b82;
 }
 
@@ -221,52 +384,84 @@ footer p {
   font-size: 12px;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 900px) {
+  .preview-workspace {
+    grid-template-columns: 1fr;
+    gap: 56px;
+    padding: 72px 0;
+  }
+
+  .intro-panel {
+    max-width: 650px;
+  }
+
+  .ticket-stage {
+    width: min(100%, 650px);
+  }
+}
+
+@media (max-width: 600px) {
   .page-shell {
-    width: min(100% - 28px, 620px);
+    width: min(100% - 28px, 520px);
     padding-top: 14px;
   }
 
   .build-label {
-    max-width: 120px;
+    max-width: 130px;
     text-align: right;
   }
 
-  .hero {
-    display: block;
-    padding: 72px 0 64px;
+  .preview-workspace {
+    min-height: 0;
+    padding: 58px 0;
   }
 
   h1 {
-    font-size: clamp(44px, 13vw, 72px);
+    font-size: clamp(58px, 20vw, 86px);
   }
 
-  h1 span {
-    margin: 8px 0 0;
-  }
-
-  .hero-copy {
-    margin-top: 44px;
-  }
-
-  .hero-actions {
-    margin-top: 26px;
-  }
-
-  .transfer-rail ol {
+  .url-controls {
     grid-template-columns: 1fr;
   }
 
-  .transfer-rail li + li {
+  .url-controls .ant-btn {
+    width: 100%;
+  }
+
+  .ticket-stage {
+    min-height: 430px;
+    box-shadow: 10px 10px 0 rgba(74, 112, 128, 0.11);
+  }
+
+  .empty-ticket,
+  .loading-ticket {
+    min-height: 428px;
+    padding: 30px 20px;
+  }
+
+  .ticket-copy {
+    padding: 22px 20px 24px;
+  }
+
+  .ticket-copy dl {
+    grid-template-columns: 1fr;
+  }
+
+  .ticket-copy dl div + div {
+    padding-left: 0;
     border-top: 1px solid #aebfba;
     border-left: 0;
   }
 
-  .transfer-rail li::after {
-    top: auto;
-    right: auto;
-    bottom: -5px;
-    left: 40px;
+  .safety-rail {
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+    padding: 18px;
+  }
+
+  .safety-rail strong {
+    grid-column: 1 / -1;
+    justify-self: start;
   }
 
   footer {

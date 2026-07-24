@@ -1,8 +1,8 @@
 # IFNET Video Relay
 
-公开微博视频下载服务的 TypeScript 单仓。当前完成 Task 01：可运行的 React 页面、Fastify 健康检查、Redis、Worker 心跳、Nginx 和 Docker Compose 基线。
+公开微博视频下载服务的 TypeScript 单仓。当前完成 Task 02：在可运行基线之上提供安全微博链接解析、视频预览和短期解析凭证。
 
-当前页面不会解析或下载视频。相关能力由后续 Task 按规格逐步实现。
+当前页面可以解析公开微博视频并展示标题、封面、时长、最高可用画质和预计大小；下载任务由后续 Task 接入。
 
 ## 环境要求
 
@@ -70,6 +70,7 @@ pnpm build
 
 - `edge` 是唯一映射宿主机端口的容器，提供页面、API 代理和未来的受保护文件传输。
 - `api` 提供 `/api/health/live` 和 `/api/health/ready`。
+- `api` 通过 `POST /api/previews` 接收标准微博视频 URL 或 `t.cn` 短链接，逐跳完成域名、DNS 和连接目标校验后返回预览。
 - `worker` 当前只写入 Redis 心跳，后续接入 BullMQ 和下载进程。
 - `redis` 保存心跳与后续短期任务状态，不映射公网端口。
 - `storage-init` 只负责把共享下载卷交给非 root 的 Node.js 用户，完成后退出。
@@ -78,6 +79,8 @@ pnpm build
 ## 测试边界
 
 主要测试边界是 Fastify HTTP API。`ExternalServices` 统一封装时钟、DNS、逐跳请求、下载进程和合并进程，测试可以逐项替换；生产默认实现对尚未接入的外部操作失败关闭。`createHttpHarness` 动态启动隔离 Redis、真实 Worker 和独立临时下载目录，通过实际 `checkReadiness` 组装 Fastify，并统一负责清理。快速回归测试另行覆盖 Redis 故障、Worker 心跳过期和下载目录不可用。
+
+预览接口只允许明确列出的微博域名，不接受用户信息、自定义端口或直接 IP；每个重定向目标都会重新解析并拒绝非公网地址，实际 HTTP 连接固定到该次已批准的 DNS 结果。预览凭证使用 `PREVIEW_TOKEN_SECRET` 加密认证，默认五分钟有效；生产环境必须替换示例密钥。
 
 ## 项目文档
 

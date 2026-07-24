@@ -1,9 +1,10 @@
+import { randomBytes } from 'node:crypto';
 import process from 'node:process';
 
 import { Redis } from 'ioredis';
 
 import { buildApp } from './app.js';
-import { createFailClosedExternalServices } from './runtime/external-services.js';
+import { createProductionExternalServices } from './runtime/production-external-services.js';
 import { createReadinessCheck } from './runtime/readiness.js';
 
 const host = process.env.HOST ?? '0.0.0.0';
@@ -12,6 +13,8 @@ const redisUrl = process.env.REDIS_URL ?? 'redis://localhost:6379';
 const downloadsDirectory = process.env.DOWNLOAD_DIR ?? './data/downloads';
 const heartbeatKey = process.env.WORKER_HEARTBEAT_KEY ?? 'worker:heartbeat';
 const heartbeatMaxAgeMs = Number(process.env.WORKER_HEARTBEAT_MAX_AGE_MS ?? '15000');
+const previewTokenSecret =
+  process.env.PREVIEW_TOKEN_SECRET || randomBytes(32).toString('base64url');
 
 const redis = new Redis(redisUrl, {
   connectTimeout: 2_000,
@@ -24,8 +27,9 @@ const app = buildApp({
     heartbeatMaxAgeMs,
     redis,
   }),
-  externalServices: createFailClosedExternalServices(),
+  externalServices: createProductionExternalServices(),
   logger: true,
+  previewTokenSecret,
 });
 
 async function shutdown(signal: string): Promise<void> {

@@ -33,6 +33,7 @@ services:
     environment:
       DOWNLOAD_DIR: /data/downloads
       REDIS_URL: redis://redis:6379
+      PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:-}
       WORKER_HEARTBEAT_KEY: worker:heartbeat
     volumes:
       - downloads:/data/downloads

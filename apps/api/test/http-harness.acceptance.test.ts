@@ -18,10 +18,24 @@ describe('HTTP acceptance harness', () => {
       location: 'https://weibo.com/video',
       statusCode: 302,
     }));
+    const inspectVideo = vi.fn(async () => ({
+      durationSeconds: 1,
+      formats: [],
+      thumbnailUrl: '',
+      title: '',
+      videoId: '',
+    }));
     const runDownload = vi.fn(async () => ({ exitCode: 0 }));
     const runMerge = vi.fn(async () => ({ exitCode: 0 }));
     const harness = await createHttpHarness({
-      externalServices: { now, requestRedirect, resolveDns, runDownload, runMerge },
+      externalServices: {
+        inspectVideo,
+        now,
+        requestRedirect,
+        resolveDns,
+        runDownload,
+        runMerge,
+      },
     });
     harnesses.push(harness);
 
@@ -30,6 +44,7 @@ describe('HTTP acceptance harness', () => {
     expect(harness.workerPid).toBeGreaterThan(0);
     expect(harness.app.externalServices).toEqual({
       now,
+      inspectVideo,
       requestRedirect,
       resolveDns,
       runDownload,
