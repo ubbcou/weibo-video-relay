@@ -26,7 +26,17 @@ export type PreviewErrorCode =
   | 'PRIVATE_VIDEO'
   | 'NO_SUPPORTED_FORMAT'
   | 'VIDEO_TOO_LARGE'
-  | 'UPSTREAM_FAILURE';
+  | 'UPSTREAM_FAILURE'
+  | 'PREVIEW_MINUTE_LIMIT'
+  | 'PREVIEW_DAILY_LIMIT'
+  | 'PREVIEW_CAPACITY'
+  | 'PREVIEW_TIMEOUT';
+
+export interface PreviewQuota {
+  dailyRemaining: number;
+  minuteRemaining: number;
+  resetsAt: string;
+}
 
 export interface PreviewSuccessResponse {
   canCreateTask: true;
@@ -34,6 +44,7 @@ export interface PreviewSuccessResponse {
   estimatedBytes: number | null;
   previewToken: string;
   previewTokenExpiresAt: string;
+  quota: PreviewQuota;
   resolution: string;
   selectedFormat: string;
   sizeKnown: boolean;
@@ -46,5 +57,7 @@ export interface ApiErrorResponse {
   error: {
     code: PreviewErrorCode;
     message: string;
+    retryAfterSeconds?: number;
   };
+  quota?: PreviewQuota;
 }

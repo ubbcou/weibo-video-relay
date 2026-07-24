@@ -11,6 +11,7 @@ import { createWeiboInspector } from '../src/runtime/weibo-inspector.js';
 const apps: Array<ReturnType<typeof buildApp>> = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   await Promise.all(apps.splice(0).map((app) => app.close()));
 });
 
@@ -175,6 +176,312 @@ function createInspectorApp(
 }
 
 describe('video preview HTTP API', () => {
+  it('counts invalid requests and rejects the eleventh request in one minute', async () => {
+    const { app } = createApp();
+
+    for (let attempt = 1; attempt <= 10; attempt += 1) {
+      const response = await app.inject({
+        method: 'POST',
+        payload: { url: 'not a URL' },
+        url: '/api/previews',
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({
+        error: { code: 'INVALID_URL' },
+        quota: {
+          dailyRemaining: 20 - attempt,
+          minuteRemaining: 10 - attempt,
+          resetsAt: '2026-07-24T16:00:00.000Z',
+        },
+      });
+    }
+
+    const limited = await app.inject({
+      method: 'POST',
+      payload: { url: 'not a URL' },
+      url: '/api/previews',
+    });
+
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers['retry-after']).toBe('60');
+    expect(limited.json()).toEqual({
+      error: {
+        code: 'PREVIEW_MINUTE_LIMIT',
+        message: '解析请求过于频繁，请稍后重试。',
+        retryAfterSeconds: 60,
+      },
+      quota: {
+        dailyRemaining: 10,
+        minuteRemaining: 0,
+        resetsAt: '2026-07-24T16:00:00.000Z',
+      },
+    });
+
+    const otherVisitor = await app.inject({
+      headers: { 'x-forwarded-for': '203.0.113.11' },
+      method: 'POST',
+      payload: { url: 'not a URL' },
+      remoteAddress: '172.18.0.5',
+      url: '/api/previews',
+    });
+    expect(otherVisitor.statusCode).toBe(400);
+    expect(otherVisitor.json()).toMatchObject({
+      quota: { dailyRemaining: 19, minuteRemaining: 9 },
+    });
+  });
+
+  it('resets the minute window and the daily quota at midnight in Asia/Shanghai', async () => {
+    let now = Date.UTC(2026, 6, 24, 8);
+    const { app } = createApp({ now: () => now });
+    const request = () =>
+      app.inject({
+        method: 'POST',
+        payload: { url: 'not a URL' },
+        url: '/api/previews',
+      });
+
+    for (let attempt = 0; attempt < 10; attempt += 1) await request();
+    now += 60_000;
+    for (let attempt = 0; attempt < 10; attempt += 1) await request();
+    now += 60_000;
+
+    const dailyLimited = await request();
+    expect(dailyLimited.statusCode).toBe(429);
+    expect(dailyLimited.headers['retry-after']).toBe(String(7 * 60 * 60 + 58 * 60));
+    expect(dailyLimited.json()).toEqual({
+      error: {
+        code: 'PREVIEW_DAILY_LIMIT',
+        message: '今天的解析次数已用完，请在额度重置后重试。',
+        retryAfterSeconds: 7 * 60 * 60 + 58 * 60,
+      },
+      quota: {
+        dailyRemaining: 0,
+        minuteRemaining: 10,
+        resetsAt: '2026-07-24T16:00:00.000Z',
+      },
+    });
+
+    now = Date.UTC(2026, 6, 24, 16);
+    const afterMidnight = await request();
+    expect(afterMidnight.statusCode).toBe(400);
+    expect(afterMidnight.json()).toMatchObject({
+      quota: {
+        dailyRemaining: 19,
+        minuteRemaining: 9,
+        resetsAt: '2026-07-25T16:00:00.000Z',
+      },
+    });
+  });
+
+  it('limits visitors independently behind the trusted reverse proxy', async () => {
+    const { app } = createApp();
+    const request = (clientIp: string) =>
+      app.inject({
+        headers: { 'x-forwarded-for': clientIp },
+        method: 'POST',
+        payload: { url: 'not a URL' },
+        remoteAddress: '172.18.0.5',
+        url: '/api/previews',
+      });
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      expect((await request('203.0.113.10')).statusCode).toBe(400);
+    }
+    expect((await request('203.0.113.10')).statusCode).toBe(429);
+
+    const otherVisitor = await request('203.0.113.11');
+    expect(otherVisitor.statusCode).toBe(400);
+    expect(otherVisitor.json()).toMatchObject({
+      quota: { dailyRemaining: 19, minuteRemaining: 9 },
+    });
+  });
+
+  it('reuses a normalized URL for five minutes and refreshes the preview token', async () => {
+    let now = Date.UTC(2026, 6, 24, 8);
+    const { app, externalServices } = createApp({ now: () => now });
+    const request = (url: string) =>
+      app.inject({ method: 'POST', payload: { url }, url: '/api/previews' });
+
+    const first = await request('https://weibo.com/tv/show/1034:5054085358092320');
+    now += 4 * 60_000;
+    const cached = await request('https://weibo.com/tv/show/1034:5054085358092320#share');
+
+    expect(first.statusCode).toBe(200);
+    expect(cached.statusCode).toBe(200);
+    expect(cached.json()).toMatchObject({
+      previewTokenExpiresAt: '2026-07-24T08:09:00.000Z',
+      quota: { dailyRemaining: 18, minuteRemaining: 9 },
+    });
+    expect(cached.json().previewToken).not.toBe(first.json().previewToken);
+    expect(externalServices.requestPinnedHttp).toHaveBeenCalledTimes(1);
+    expect(externalServices.inspectVideo).toHaveBeenCalledTimes(1);
+
+    now += 60_001;
+    const expired = await request('https://weibo.com/tv/show/1034:5054085358092320');
+
+    expect(expired.statusCode).toBe(200);
+    expect(externalServices.requestPinnedHttp).toHaveBeenCalledTimes(2);
+    expect(externalServices.inspectVideo).toHaveBeenCalledTimes(2);
+  });
+
+  it('allows at most two real resolutions at once', async () => {
+    const pending: Array<() => void> = [];
+    const inspectVideo = vi.fn(
+      () =>
+        new Promise<Awaited<ReturnType<ExternalServices['inspectVideo']>>>((resolve) => {
+          pending.push(() =>
+            resolve({
+              durationSeconds: 95,
+              formats: [
+                {
+                  container: 'mp4',
+                  estimatedBytes: 120 * 1024 * 1024,
+                  formatId: 'mp4-1080p',
+                  height: 1080,
+                  mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
+                  width: 1920,
+                },
+              ],
+              thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
+              title: '测试视频',
+              videoId: '5054085358092320',
+            }),
+          );
+        }),
+    );
+    const { app } = createApp({ inspectVideo });
+    const request = (id: string) =>
+      app.inject({
+        method: 'POST',
+        payload: { url: `https://weibo.com/tv/show/${id}` },
+        url: '/api/previews',
+      });
+
+    const first = request('1034:first');
+    const second = request('1034:second');
+    await vi.waitFor(() => expect(inspectVideo).toHaveBeenCalledTimes(2));
+
+    const busy = await request('1034:third');
+    expect(busy.statusCode).toBe(503);
+    expect(busy.headers['retry-after']).toBe('1');
+    expect(busy.json()).toMatchObject({
+      error: {
+        code: 'PREVIEW_CAPACITY',
+        message: '当前解析请求较多，请稍后重试。',
+        retryAfterSeconds: 1,
+      },
+      quota: { dailyRemaining: 17, minuteRemaining: 7 },
+    });
+    expect(inspectVideo).toHaveBeenCalledTimes(2);
+
+    pending.splice(0).forEach((resolve) => resolve());
+    await Promise.all([first, second]);
+  });
+
+  it('aborts a resolution after twenty seconds and releases its capacity', async () => {
+    let aborted = false;
+    const successfulInspection = {
+      durationSeconds: 95,
+      formats: [
+        {
+          container: 'mp4',
+          estimatedBytes: 120 * 1024 * 1024,
+          formatId: 'mp4-1080p',
+          height: 1080,
+          mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
+          width: 1920,
+        },
+      ],
+      thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
+      title: '测试视频',
+      videoId: '5054085358092320',
+    };
+    const inspectVideo = vi
+      .fn<ExternalServices['inspectVideo']>()
+      .mockImplementationOnce(
+        ({ signal }) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener(
+              'abort',
+              () => {
+                aborted = true;
+                reject(signal.reason);
+              },
+              { once: true },
+            );
+          }),
+      )
+      .mockResolvedValue(successfulInspection);
+    const { app } = createApp({ inspectVideo });
+    await app.ready();
+    vi.useFakeTimers({ toFake: ['clearTimeout', 'setTimeout'] });
+    const request = (id: string) =>
+      app.inject({
+        method: 'POST',
+        payload: { url: `https://weibo.com/tv/show/${id}` },
+        url: '/api/previews',
+      });
+
+    const pending = request('1034:timeout').then((response) => response);
+    await vi.waitFor(() => expect(inspectVideo).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(20_000);
+    const timedOut = await pending;
+
+    expect(timedOut.statusCode).toBe(504);
+    expect(timedOut.json()).toMatchObject({
+      error: { code: 'PREVIEW_TIMEOUT', message: '微博视频解析超时，请重试。' },
+      quota: { dailyRemaining: 19, minuteRemaining: 9 },
+    });
+    expect(aborted).toBe(true);
+
+    const afterTimeout = await request('1034:after-timeout');
+    expect(afterTimeout.statusCode).toBe(200);
+  });
+
+  it('coalesces concurrent requests for the same normalized URL', async () => {
+    let finishInspection: (() => void) | undefined;
+    const inspectVideo = vi.fn(
+      () =>
+        new Promise<Awaited<ReturnType<ExternalServices['inspectVideo']>>>((resolve) => {
+          finishInspection = () =>
+            resolve({
+              durationSeconds: 95,
+              formats: [
+                {
+                  container: 'mp4',
+                  estimatedBytes: 120 * 1024 * 1024,
+                  formatId: 'mp4-1080p',
+                  height: 1080,
+                  mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
+                  width: 1920,
+                },
+              ],
+              thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
+              title: '测试视频',
+              videoId: '5054085358092320',
+            });
+        }),
+    );
+    const { app } = createApp({ inspectVideo });
+    const request = (url: string) =>
+      app
+        .inject({ method: 'POST', payload: { url }, url: '/api/previews' })
+        .then((response) => response);
+
+    const first = request('https://weibo.com/tv/show/1034:5054085358092320');
+    await vi.waitFor(() => expect(inspectVideo).toHaveBeenCalledTimes(1));
+    const second = request('https://weibo.com/tv/show/1034:5054085358092320#share');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    finishInspection?.();
+
+    const [firstResponse, secondResponse] = await Promise.all([first, second]);
+    expect(firstResponse.statusCode).toBe(200);
+    expect(secondResponse.statusCode).toBe(200);
+    expect(secondResponse.json().previewToken).not.toBe(firstResponse.json().previewToken);
+    expect(inspectVideo).toHaveBeenCalledTimes(1);
+  });
+
   it('previews a public standard Weibo video URL', async () => {
     const { app } = createInspectorApp();
 
@@ -291,7 +598,7 @@ describe('video preview HTTP API', () => {
     });
 
     expect(response.statusCode).toBe(403);
-    expect(response.json()).toEqual({
+    expect(response.json()).toMatchObject({
       error: { code: 'UNSAFE_ADDRESS', message: '该地址未通过安全检查。' },
     });
     expect(requestPinnedHttp).toHaveBeenCalledTimes(1);
@@ -311,7 +618,7 @@ describe('video preview HTTP API', () => {
     });
 
     expect(response.statusCode).toBe(403);
-    expect(response.json()).toEqual({
+    expect(response.json()).toMatchObject({
       error: { code: 'UNSAFE_ADDRESS', message: '该地址未通过安全检查。' },
     });
     expect(requestPinnedHttp).toHaveBeenCalledTimes(1);
@@ -387,7 +694,7 @@ describe('video preview HTTP API', () => {
     });
 
     expect(response.statusCode).toBe(422);
-    expect(response.json()).toEqual({
+    expect(response.json()).toMatchObject({
       error: {
         code: 'VIDEO_TOO_LARGE',
         message: '该视频的可用格式均超过 500 MB，无法生成下载文件。',

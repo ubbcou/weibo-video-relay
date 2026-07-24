@@ -25,7 +25,12 @@ const ALLOWED_HOSTS = new Set([
   't.cn',
 ]);
 
-const ERROR_MESSAGES: Record<PreviewErrorCode, string> = {
+type ResolutionErrorCode = Exclude<
+  PreviewErrorCode,
+  'PREVIEW_CAPACITY' | 'PREVIEW_DAILY_LIMIT' | 'PREVIEW_MINUTE_LIMIT' | 'PREVIEW_TIMEOUT'
+>;
+
+const ERROR_MESSAGES: Record<ResolutionErrorCode, string> = {
   INVALID_URL: '请输入有效的微博视频链接。',
   UNSUPPORTED_PLATFORM: '目前仅支持公开微博视频链接。',
   UNSAFE_ADDRESS: '该地址未通过安全检查。',
@@ -40,16 +45,35 @@ const ERROR_MESSAGES: Record<PreviewErrorCode, string> = {
 interface CreatePreviewOptions {
   externalServices: ExternalServices;
   rawUrl: unknown;
+  signal?: AbortSignal;
   tokenSecret: string;
 }
 
+export interface CachedPreview {
+  canCreateTask: true;
+  durationSeconds: number;
+  estimatedBytes: number | null;
+  formatId: string;
+  mediaUrl: string;
+  resolution: string;
+  sizeKnown: boolean;
+  sourceUrl: string;
+  thumbnailUrl: string;
+  title: string;
+  videoId: string;
+}
+
 type PreviewResult =
-  | { body: PreviewSuccessResponse; statusCode: 200 }
+  | {
+      body: Omit<PreviewSuccessResponse, 'quota'>;
+      cachedPreview: CachedPreview;
+      statusCode: 200;
+    }
   | { body: ApiErrorResponse; statusCode: 400 | 403 | 422 | 502 };
 
 class PreviewError extends Error {
   constructor(
-    readonly code: PreviewErrorCode,
+    readonly code: ResolutionErrorCode,
     readonly statusCode: 400 | 403 | 422 | 502,
   ) {
     super(ERROR_MESSAGES[code]);
@@ -59,37 +83,32 @@ class PreviewError extends Error {
 export async function createPreview(options: CreatePreviewOptions): Promise<PreviewResult> {
   try {
     const url = parseInputUrl(options.rawUrl);
-    const signal = AbortSignal.timeout(PREVIEW_TIMEOUT_MS);
+    const signal = options.signal ?? AbortSignal.timeout(PREVIEW_TIMEOUT_MS);
     const { addresses, finalUrl } = await followRedirects(url, options.externalServices, signal);
     extractVideoId(finalUrl);
     const inspection = await inspectVideo(options.externalServices, finalUrl, addresses, signal);
     const selected = selectFormat(inspection.formats);
-    const expiresAt = options.externalServices.now() + TOKEN_TTL_MS;
-    const previewToken = signPreviewToken(
-      {
-        expiresAt,
-        formatId: selected.formatId,
-        mediaUrl: selected.mediaUrl,
-        sourceUrl: finalUrl.href,
-        videoId: inspection.videoId,
-      },
-      options.tokenSecret,
-    );
+    const cachedPreview: CachedPreview = {
+      canCreateTask: true,
+      durationSeconds: inspection.durationSeconds,
+      estimatedBytes: selected.estimatedBytes,
+      formatId: selected.formatId,
+      mediaUrl: selected.mediaUrl,
+      resolution: `${selected.width}×${selected.height}`,
+      sizeKnown: selected.estimatedBytes !== null,
+      sourceUrl: finalUrl.href,
+      thumbnailUrl: inspection.thumbnailUrl,
+      title: inspection.title,
+      videoId: inspection.videoId,
+    };
 
     return {
-      body: {
-        canCreateTask: true,
-        durationSeconds: inspection.durationSeconds,
-        estimatedBytes: selected.estimatedBytes,
-        previewToken,
-        previewTokenExpiresAt: new Date(expiresAt).toISOString(),
-        resolution: `${selected.width}×${selected.height}`,
-        selectedFormat: selected.formatId,
-        sizeKnown: selected.estimatedBytes !== null,
-        thumbnailUrl: inspection.thumbnailUrl,
-        title: inspection.title,
-        videoId: inspection.videoId,
-      },
+      body: createPreviewFromCache(
+        cachedPreview,
+        options.externalServices.now(),
+        options.tokenSecret,
+      ),
+      cachedPreview,
       statusCode: 200,
     };
   } catch (error) {
@@ -99,6 +118,38 @@ export async function createPreview(options: CreatePreviewOptions): Promise<Prev
       statusCode: previewError.statusCode,
     };
   }
+}
+
+export function createPreviewFromCache(
+  preview: CachedPreview,
+  now: number,
+  tokenSecret: string,
+): Omit<PreviewSuccessResponse, 'quota'> {
+  const expiresAt = now + TOKEN_TTL_MS;
+  const previewToken = signPreviewToken(
+    {
+      expiresAt,
+      formatId: preview.formatId,
+      mediaUrl: preview.mediaUrl,
+      sourceUrl: preview.sourceUrl,
+      videoId: preview.videoId,
+    },
+    tokenSecret,
+  );
+
+  return {
+    canCreateTask: true,
+    durationSeconds: preview.durationSeconds,
+    estimatedBytes: preview.estimatedBytes,
+    previewToken,
+    previewTokenExpiresAt: new Date(expiresAt).toISOString(),
+    resolution: preview.resolution,
+    selectedFormat: preview.formatId,
+    sizeKnown: preview.sizeKnown,
+    thumbnailUrl: preview.thumbnailUrl,
+    title: preview.title,
+    videoId: preview.videoId,
+  };
 }
 
 function parseInputUrl(rawUrl: unknown): URL {

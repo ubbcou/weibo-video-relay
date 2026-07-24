@@ -13,6 +13,7 @@ import type { FastifyInstance } from 'fastify';
 import { Redis } from 'ioredis';
 
 import { buildApp } from '../../src/app.js';
+import { createRedisPreviewProtectionStore } from '../../src/preview/preview-protection.js';
 import type { ExternalServices } from '../../src/runtime/external-services.js';
 import { createReadinessCheck } from '../../src/runtime/readiness.js';
 
@@ -26,6 +27,7 @@ export interface HttpHarnessOptions {
 export interface HttpHarness {
   app: FastifyInstance;
   close: () => Promise<void>;
+  createApi: (externalServices: ExternalServices) => Promise<FastifyInstance>;
   downloadsDirectory: string;
   externalServices: ExternalServices;
   redisUrl: string;
@@ -110,6 +112,8 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
   let worker: ChildProcess | undefined;
   let closed = false;
   let closing: Promise<void> | undefined;
+  const additionalApps: FastifyInstance[] = [];
+  const additionalRedisClients: Redis[] = [];
 
   async function cleanUp(): Promise<void> {
     const failures: unknown[] = [];
@@ -122,8 +126,12 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
     };
 
     await attempt(async () => app?.close());
+    await Promise.all(
+      additionalApps.splice(0).map((additionalApp) => attempt(() => additionalApp.close())),
+    );
     await attempt(async () => stopWorker(worker));
     redis?.disconnect();
+    additionalRedisClients.splice(0).forEach((client) => client.disconnect());
     await attempt(async () => {
       try {
         await execFileAsync('docker', ['rm', '--force', containerName]);
@@ -158,6 +166,30 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
     await redis.connect();
     await redis.ping();
 
+    const createApi = async (externalServices: ExternalServices): Promise<FastifyInstance> => {
+      const client = new Redis(redisUrl, {
+        connectTimeout: 1_000,
+        lazyConnect: true,
+        maxRetriesPerRequest: 1,
+      });
+      await client.connect();
+      additionalRedisClients.push(client);
+      const additionalApp = buildApp({
+        checkReadiness: createReadinessCheck({
+          downloadsDirectory,
+          heartbeatKey,
+          heartbeatMaxAgeMs: 5_000,
+          now: externalServices.now,
+          redis: client,
+        }),
+        externalServices,
+        previewProtection: createRedisPreviewProtectionStore(client),
+        previewTokenSecret: 'test-preview-token-secret',
+      });
+      additionalApps.push(additionalApp);
+      return additionalApp;
+    };
+
     worker = startWorker(redisUrl, heartbeatKey);
     await waitForWorker(redis, heartbeatKey, worker);
 
@@ -170,6 +202,8 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
         redis,
       }),
       externalServices: options.externalServices,
+      previewProtection: createRedisPreviewProtectionStore(redis),
+      previewTokenSecret: 'test-preview-token-secret',
     });
 
     if (worker.pid === undefined) throw new Error('Test worker did not start');
@@ -177,6 +211,7 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
     return {
       app,
       close,
+      createApi,
       downloadsDirectory,
       externalServices: options.externalServices,
       redisUrl,

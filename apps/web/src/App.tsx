@@ -1,17 +1,23 @@
 import { useState, type FormEvent } from 'react';
 
-import type { ApiErrorResponse, PreviewSuccessResponse } from '@ifnet/contracts';
+import type {
+  ApiErrorResponse,
+  PreviewErrorCode,
+  PreviewQuota,
+  PreviewSuccessResponse,
+} from '@ifnet/contracts';
 import { Alert, Button, ConfigProvider, Input, Spin } from 'antd';
 
 type PreviewState =
   | { status: 'idle' }
   | { status: 'loading' }
-  | { message: string; status: 'error' }
+  | { code?: PreviewErrorCode; message: string; status: 'error' }
   | { preview: PreviewSuccessResponse; status: 'success' };
 
 export function App() {
   const [url, setUrl] = useState('');
   const [state, setState] = useState<PreviewState>({ status: 'idle' });
+  const [quota, setQuota] = useState<PreviewQuota>();
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -25,9 +31,11 @@ export function App() {
         method: 'POST',
       });
       const result = (await response.json()) as PreviewSuccessResponse | ApiErrorResponse;
+      if ('quota' in result && result.quota) setQuota(result.quota);
 
       if (!response.ok || 'error' in result) {
         setState({
+          code: 'error' in result ? result.error.code : undefined,
           message: 'error' in result ? result.error.message : '视频解析失败，请稍后重试。',
           status: 'error',
         });
@@ -93,6 +101,7 @@ export function App() {
                 </Button>
               </div>
               <p className="form-hint">仅支持无需登录即可访问的公开微博视频。</p>
+              {quota ? <QuotaStatus quota={quota} /> : null}
             </form>
 
             {state.status === 'error' ? (
@@ -100,7 +109,7 @@ export function App() {
                 className="preview-error"
                 description={state.message}
                 showIcon
-                title="链接未能解析"
+                title={errorTitle(state.code)}
                 type="error"
               />
             ) : null}
@@ -128,6 +137,35 @@ export function App() {
       </main>
     </ConfigProvider>
   );
+}
+
+function QuotaStatus({ quota }: { quota: PreviewQuota }) {
+  return (
+    <div className="quota-status" aria-live="polite">
+      <span>今日剩余 {quota.dailyRemaining} 次</span>
+      <span>本分钟剩余 {quota.minuteRemaining} 次</span>
+      <span>{formatResetTime(quota.resetsAt)} 重置</span>
+    </div>
+  );
+}
+
+function errorTitle(code: PreviewErrorCode | undefined): string {
+  if (code === 'PREVIEW_MINUTE_LIMIT') return '解析过于频繁';
+  if (code === 'PREVIEW_DAILY_LIMIT') return '今日解析额度已用完';
+  if (code === 'PREVIEW_CAPACITY') return '解析服务正在忙';
+  if (code === 'PREVIEW_TIMEOUT') return '解析等待超时';
+  return '链接未能解析';
+}
+
+function formatResetTime(value: string): string {
+  return new Intl.DateTimeFormat('zh-CN', {
+    day: '2-digit',
+    hour: '2-digit',
+    hour12: false,
+    minute: '2-digit',
+    month: '2-digit',
+    timeZone: 'Asia/Shanghai',
+  }).format(new Date(value));
 }
 
 function EmptyTicket({ failed = false }: { failed?: boolean }) {

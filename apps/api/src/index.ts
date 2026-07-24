@@ -4,6 +4,7 @@ import process from 'node:process';
 import { Redis } from 'ioredis';
 
 import { buildApp } from './app.js';
+import { createRedisPreviewProtectionStore } from './preview/preview-protection.js';
 import { createProductionExternalServices } from './runtime/production-external-services.js';
 import { createReadinessCheck } from './runtime/readiness.js';
 
@@ -29,6 +30,7 @@ const app = buildApp({
   }),
   externalServices: createProductionExternalServices(),
   logger: true,
+  previewProtection: createRedisPreviewProtectionStore(redis),
   previewTokenSecret,
 });
 

@@ -165,6 +165,23 @@ h1 span {
   font-size: 12px;
 }
 
+.quota-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 14px;
+  color: #39505a;
+  font:
+    600 11px/1.5 'SFMono-Regular',
+    Consolas,
+    monospace;
+}
+
+.quota-status span:last-child {
+  color: #687b82;
+  font-weight: 400;
+}
+
 .preview-error {
   margin-top: 24px;
   border-color: rgba(172, 54, 43, 0.25);
