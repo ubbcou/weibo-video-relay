@@ -1,0 +1,45 @@
+import process from 'node:process';
+
+import { Redis } from 'ioredis';
+
+import { buildApp } from './app.js';
+import { createReadinessCheck } from './runtime/readiness.js';
+
+const host = process.env.HOST ?? '0.0.0.0';
+const port = Number(process.env.PORT ?? '3000');
+const redisUrl = process.env.REDIS_URL ?? 'redis://localhost:6379';
+const downloadsDirectory = process.env.DOWNLOAD_DIR ?? './data/downloads';
+const heartbeatKey = process.env.WORKER_HEARTBEAT_KEY ?? 'worker:heartbeat';
+const heartbeatMaxAgeMs = Number(process.env.WORKER_HEARTBEAT_MAX_AGE_MS ?? '15000');
+
+const redis = new Redis(redisUrl, {
+  connectTimeout: 2_000,
+  maxRetriesPerRequest: 1,
+});
+const app = buildApp({
+  checkReadiness: createReadinessCheck({
+    downloadsDirectory,
+    heartbeatKey,
+    heartbeatMaxAgeMs,
+    redis,
+  }),
+  logger: true,
+});
+
+async function shutdown(signal: string): Promise<void> {
+  app.log.info({ signal }, 'shutting down API');
+  await app.close();
+  await redis.quit();
+  process.exit(0);
+}
+
+process.once('SIGINT', () => void shutdown('SIGINT'));
+process.once('SIGTERM', () => void shutdown('SIGTERM'));
+
+try {
+  await app.listen({ host, port });
+} catch (error) {
+  app.log.error(error, 'failed to start API');
+  redis.disconnect();
+  process.exit(1);
+}

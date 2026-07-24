@@ -1,0 +1,92 @@
+services:
+  storage-init:
+    image: alpine:3.22
+    command: ['chown', '-R', '1000:1000', '/data/downloads']
+    volumes:
+      - downloads:/data/downloads
+    restart: 'no'
+
+  edge:
+    build:
+      context: .
+      dockerfile: infra/nginx/Dockerfile
+    restart: unless-stopped
+    ports:
+      - '${APP_PORT:-8080}:80'
+    volumes:
+      - downloads:/data/downloads:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1/healthz']
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  api:
+    build:
+      context: .
+      dockerfile: infra/node/Dockerfile
+    command: ['node', 'apps/api/dist/index.js']
+    restart: unless-stopped
+    environment:
+      DOWNLOAD_DIR: /data/downloads
+      REDIS_URL: redis://redis:6379
+      WORKER_HEARTBEAT_KEY: worker:heartbeat
+    volumes:
+      - downloads:/data/downloads
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:3000/api/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  worker:
+    build:
+      context: .
+      dockerfile: infra/node/Dockerfile
+    command: ['node', 'apps/worker/dist/index.js']
+    restart: unless-stopped
+    environment:
+      REDIS_URL: redis://redis:6379
+      WORKER_HEARTBEAT_KEY: worker:heartbeat
+    volumes:
+      - downloads:/data/downloads
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'node', 'apps/worker/dist/healthcheck.js']
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7.4-alpine
+    command: ['redis-server', '--appendonly', 'yes']
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  downloads:
+  redis-data:
