@@ -6,6 +6,10 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import type { ReadyHealthResponse } from '@ifnet/contracts';
 
 import type { ExternalServices } from './runtime/external-services.js';
+import {
+  PREVIEW_CACHE_TTL_MS,
+  PREVIEW_RESOLUTION_TIMEOUT_MS,
+} from './preview/preview-constants.js';
 import { createPreview, createPreviewFromCache } from './preview/create-preview.js';
 import {
   createMemoryPreviewProtectionStore,
@@ -117,7 +121,7 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
         timeout = setTimeout(() => {
           resolve(undefined);
           abortController.abort(new Error('Preview resolution timed out'));
-        }, 20_000);
+        }, PREVIEW_RESOLUTION_TIMEOUT_MS);
       });
       const result = await Promise.race([
         createPreview({
@@ -141,7 +145,7 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
         await previewProtection.setCachedPreview(
           cacheKey,
           result.cachedPreview,
-          dependencies.externalServices.now() + 5 * 60_000,
+          dependencies.externalServices.now() + PREVIEW_CACHE_TTL_MS,
         );
       }
 

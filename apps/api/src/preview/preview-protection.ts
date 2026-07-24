@@ -4,6 +4,10 @@ import type { PreviewQuota } from '@ifnet/contracts';
 import type { Redis } from 'ioredis';
 
 import type { CachedPreview } from './create-preview.js';
+import {
+  PREVIEW_RESOLUTION_LEASE_MS,
+  PREVIEW_RESOLUTION_LOCK_TTL_MS,
+} from './preview-constants.js';
 
 const DAILY_LIMIT = 20;
 const MINUTE_LIMIT = 10;
@@ -128,7 +132,10 @@ export function createMemoryPreviewProtectionStore(): PreviewProtectionStore {
       }
       if (activeResolutions.size >= 2) return 'busy';
 
-      activeResolutions.set(leaseId, { cacheKey, expiresAt: now + 20_000 });
+      activeResolutions.set(leaseId, {
+        cacheKey,
+        expiresAt: now + PREVIEW_RESOLUTION_LEASE_MS,
+      });
       return 'acquired';
     },
   };
@@ -214,9 +221,9 @@ export function createRedisPreviewProtectionStore(
           activeKey,
           lockKeyFor(cacheKey),
           now,
-          now + 20_000,
+          now + PREVIEW_RESOLUTION_LEASE_MS,
           leaseId,
-          25_000,
+          PREVIEW_RESOLUTION_LOCK_TTL_MS,
         ),
       );
       if (result === 1) return 'acquired';

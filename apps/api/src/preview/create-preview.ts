@@ -11,11 +11,10 @@ import {
 } from '../runtime/external-services.js';
 import { resolvePublicAddresses, SafeDnsError } from '../runtime/safe-dns.js';
 import { isWeiboVisitorRedirect } from '../runtime/weibo-inspector.js';
+import { PREVIEW_CACHE_TTL_MS, PREVIEW_RESOLUTION_TIMEOUT_MS } from './preview-constants.js';
 
 const MAX_BYTES = 500 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
-const PREVIEW_TIMEOUT_MS = 20_000;
-const TOKEN_TTL_MS = 5 * 60 * 1000;
 const ALLOWED_HOSTS = new Set([
   'm.weibo.cn',
   'video.weibo.com',
@@ -83,7 +82,7 @@ class PreviewError extends Error {
 export async function createPreview(options: CreatePreviewOptions): Promise<PreviewResult> {
   try {
     const url = parseInputUrl(options.rawUrl);
-    const signal = options.signal ?? AbortSignal.timeout(PREVIEW_TIMEOUT_MS);
+    const signal = options.signal ?? AbortSignal.timeout(PREVIEW_RESOLUTION_TIMEOUT_MS);
     const { addresses, finalUrl } = await followRedirects(url, options.externalServices, signal);
     extractVideoId(finalUrl);
     const inspection = await inspectVideo(options.externalServices, finalUrl, addresses, signal);
@@ -125,7 +124,7 @@ export function createPreviewFromCache(
   now: number,
   tokenSecret: string,
 ): Omit<PreviewSuccessResponse, 'quota'> {
-  const expiresAt = now + TOKEN_TTL_MS;
+  const expiresAt = now + PREVIEW_CACHE_TTL_MS;
   const previewToken = signPreviewToken(
     {
       expiresAt,

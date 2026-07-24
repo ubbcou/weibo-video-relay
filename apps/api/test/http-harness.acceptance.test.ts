@@ -71,42 +71,44 @@ describe('HTTP acceptance harness', () => {
   it('shares quotas, resolution capacity, and preview cache across API instances', async () => {
     let now = Date.UTC(2026, 6, 24, 8);
     const pendingInspections: Array<() => void> = [];
-    const inspectVideo = vi.fn(
-      () =>
-        new Promise<{
-          durationSeconds: number;
-          formats: readonly {
-            container: string;
-            estimatedBytes: number;
-            formatId: string;
-            height: number;
-            mediaUrl: string;
-            width: number;
-          }[];
-          thumbnailUrl: string;
-          title: string;
-          videoId: string;
-        }>((resolve) => {
-          pendingInspections.push(() =>
-            resolve({
-              durationSeconds: 95,
-              formats: [
-                {
-                  container: 'mp4',
-                  estimatedBytes: 120 * 1024 * 1024,
-                  formatId: 'mp4-1080p',
-                  height: 1080,
-                  mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
-                  width: 1920,
-                },
-              ],
-              thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
-              title: '测试视频',
-              videoId: '5054085358092320',
-            }),
-          );
-        }),
-    );
+    let inspectionAttempts = 0;
+    const successfulInspection = {
+      durationSeconds: 95,
+      formats: [
+        {
+          container: 'mp4',
+          estimatedBytes: 120 * 1024 * 1024,
+          formatId: 'mp4-1080p',
+          height: 1080,
+          mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
+          width: 1920,
+        },
+      ],
+      thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
+      title: '测试视频',
+      videoId: '5054085358092320',
+    };
+    const inspectVideo = vi.fn(() => {
+      inspectionAttempts += 1;
+      if (inspectionAttempts > 2) return Promise.resolve(successfulInspection);
+
+      return new Promise<{
+        durationSeconds: number;
+        formats: readonly {
+          container: string;
+          estimatedBytes: number;
+          formatId: string;
+          height: number;
+          mediaUrl: string;
+          width: number;
+        }[];
+        thumbnailUrl: string;
+        title: string;
+        videoId: string;
+      }>((resolve) => {
+        pendingInspections.push(() => resolve(successfulInspection));
+      });
+    });
     const externalServices = {
       inspectVideo,
       now: vi.fn(() => now),
@@ -144,6 +146,7 @@ describe('HTTP acceptance harness', () => {
     const first = resolve(harness.app, '1034:first');
     const second = resolve(secondApp, '1034:second');
     await vi.waitFor(() => expect(inspectVideo).toHaveBeenCalledTimes(2));
+    now += 20_000;
     const busy = await resolve(harness.app, '1034:third');
     expect(busy.statusCode).toBe(503);
     expect(busy.json()).toMatchObject({ error: { code: 'PREVIEW_CAPACITY' } });
@@ -154,7 +157,5 @@ describe('HTTP acceptance harness', () => {
     const cached = await resolve(secondApp, '1034:first');
     expect(cached.statusCode).toBe(200);
     expect(inspectVideo).toHaveBeenCalledTimes(2);
-
-    now += 5 * 60_000 + 1;
   });
 });
