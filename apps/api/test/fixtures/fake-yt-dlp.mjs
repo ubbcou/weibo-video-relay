@@ -6,8 +6,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const outputFlag = process.argv.indexOf('--output');
 const outputPath = process.argv[outputFlag + 1];
+const refererFlag = process.argv.indexOf('--referer');
+const referer = process.argv[refererFlag + 1];
 const mediaUrl = process.argv.at(-1);
-if (outputFlag < 0 || !outputPath || mediaUrl !== 'https://f.video.weibocdn.com/video.mp4') {
+if (
+  outputFlag < 0 ||
+  !outputPath ||
+  (process.env.FAKE_REQUIRED_REFERER && referer !== process.env.FAKE_REQUIRED_REFERER) ||
+  mediaUrl !== 'https://f.video.weibocdn.com/video.mp4'
+) {
   process.exit(2);
 }
 

@@ -227,6 +227,37 @@ describe('protected MP4 download', () => {
     expect(failed.body).not.toContain('f.video.weibocdn.com');
     expect(failed.body).not.toContain('upstream-secret');
   });
+
+  it('generates an MP4 when the media CDN requires the source page as Referer', async () => {
+    const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
+    const sourceUrl = 'https://weibo.com/tv/show/1034:5054085358092320';
+    const harness = await createHttpHarness({
+      externalServices: {
+        inspectVideo: vi.fn(async () => createSuccessfulVideoInspection()),
+        now: vi.fn(() => Date.now()),
+        requestPinnedHttp: vi.fn(async () => ({ statusCode: 200 })),
+        resolveDns: vi.fn(async () => [{ address: '8.8.8.8', family: 4 as const }]),
+        runDownload: vi.fn(async () => ({ exitCode: 0 })),
+        runMerge: vi.fn(async () => ({ exitCode: 0 })),
+      },
+      workerEnvironment: {
+        FAKE_REQUIRED_REFERER: sourceUrl,
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+    const preview = await harness.app.inject({
+      method: 'POST',
+      payload: { url: sourceUrl },
+      remoteAddress: '203.0.113.43',
+      url: '/api/previews',
+    });
+    const task = await createTask(harness, preview.json().previewToken as string, '203.0.113.43');
+
+    const terminal = await waitForTerminalStatus(harness, task, '203.0.113.43');
+    expect(terminal.json().status).toBe('completed');
+  });
 });
 
 interface CreatedTask {
@@ -270,4 +301,19 @@ async function waitForStatus(
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`Timed out waiting for task ${task.taskId} to reach ${status}`);
+}
+
+async function waitForTerminalStatus(
+  harness: HttpHarness,
+  task: CreatedTask,
+  remoteAddress: string,
+) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const response = await getTask(harness, task, remoteAddress);
+    if (response.statusCode === 200 && ['completed', 'failed'].includes(response.json().status)) {
+      return response;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for task ${task.taskId} to finish`);
 }

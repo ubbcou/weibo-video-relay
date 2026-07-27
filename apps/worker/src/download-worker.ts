@@ -61,6 +61,8 @@ async function processDownload(
     await runProcess(options.ytDlpPath, [
       '--no-playlist',
       '--no-part',
+      '--referer',
+      job.data.preview.sourceUrl,
       '--output',
       sourcePath,
       '--',
