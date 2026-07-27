@@ -1,31 +1,31 @@
 import { access, readFile, rm } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
 import { createSuccessfulVideoInspection } from './support/video-inspection.js';
 
 const harnesses: HttpHarness[] = [];
+const mediaServers: Server[] = [];
 
 afterEach(async () => {
   await Promise.all(harnesses.splice(0).map((harness) => harness.close()));
+  await Promise.all(mediaServers.splice(0).map(closeServer));
 });
 
 describe('protected MP4 download', () => {
   it('creates a task only from an untampered, unexpired preview token', async () => {
     let now = Date.UTC(2026, 6, 27, 8);
     const harness = await createHttpHarness({
-      externalServices: {
-        inspectVideo: vi.fn(async () => createSuccessfulVideoInspection()),
+      externalServices: createSuccessfulExternalServices({
         now: vi.fn(() => now),
-        requestPinnedHttp: vi.fn(async () => ({ statusCode: 200 })),
-        resolveDns: vi.fn(async () => [{ address: '8.8.8.8', family: 4 as const }]),
-        runDownload: vi.fn(async () => ({ exitCode: 0 })),
-        runMerge: vi.fn(async () => ({ exitCode: 0 })),
-      },
+      }),
     });
     harnesses.push(harness);
 
@@ -83,14 +83,7 @@ describe('protected MP4 download', () => {
 
   it('runs one real BullMQ task at a time through download, merge, and completion', async () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
-    const externalServices = {
-      inspectVideo: vi.fn(async () => createSuccessfulVideoInspection()),
-      now: vi.fn(() => Date.now()),
-      requestPinnedHttp: vi.fn(async () => ({ statusCode: 200 })),
-      resolveDns: vi.fn(async () => [{ address: '8.8.8.8', family: 4 as const }]),
-      runDownload: vi.fn(async () => ({ exitCode: 0 })),
-      runMerge: vi.fn(async () => ({ exitCode: 0 })),
-    };
+    const externalServices = createSuccessfulExternalServices();
     const harness = await createHttpHarness({
       externalServices,
       workerEnvironment: {
@@ -195,14 +188,7 @@ describe('protected MP4 download', () => {
   it('returns a stable safe error when an external media process fails', async () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
     const harness = await createHttpHarness({
-      externalServices: {
-        inspectVideo: vi.fn(async () => createSuccessfulVideoInspection()),
-        now: vi.fn(() => Date.now()),
-        requestPinnedHttp: vi.fn(async () => ({ statusCode: 200 })),
-        resolveDns: vi.fn(async () => [{ address: '8.8.8.8', family: 4 as const }]),
-        runDownload: vi.fn(async () => ({ exitCode: 0 })),
-        runMerge: vi.fn(async () => ({ exitCode: 0 })),
-      },
+      externalServices: createSuccessfulExternalServices(),
       workerEnvironment: {
         FAKE_DOWNLOAD_FAIL: '1',
         FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
@@ -235,17 +221,19 @@ describe('protected MP4 download', () => {
   it('generates an MP4 when the media CDN requires the source page as Referer', async () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
     const sourceUrl = 'https://weibo.com/tv/show/1034:5054085358092320';
+    const mediaUrl = await startRefererProtectedMediaServer(sourceUrl);
     const harness = await createHttpHarness({
-      externalServices: {
-        inspectVideo: vi.fn(async () => createSuccessfulVideoInspection()),
-        now: vi.fn(() => Date.now()),
-        requestPinnedHttp: vi.fn(async () => ({ statusCode: 200 })),
-        resolveDns: vi.fn(async () => [{ address: '8.8.8.8', family: 4 as const }]),
-        runDownload: vi.fn(async () => ({ exitCode: 0 })),
-        runMerge: vi.fn(async () => ({ exitCode: 0 })),
-      },
+      externalServices: createSuccessfulExternalServices({
+        inspectVideo: vi.fn(async () => {
+          const inspection = createSuccessfulVideoInspection();
+          return {
+            ...inspection,
+            formats: inspection.formats.map((format) => ({ ...format, mediaUrl })),
+          };
+        }),
+      }),
       workerEnvironment: {
-        FAKE_REQUIRED_REFERER: sourceUrl,
+        FAKE_FETCH_MEDIA: '1',
         FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
         YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
       },
@@ -259,15 +247,14 @@ describe('protected MP4 download', () => {
     });
     const task = await createTask(harness, preview.json().previewToken as string, '203.0.113.43');
 
-    const terminal = await waitForTerminalStatus(harness, task, '203.0.113.43');
-    expect(terminal.json().status).toBe('completed');
+    await waitForStatus(harness, task, '203.0.113.43', 'completed');
   });
 
   it('reports queue position, byte progress, percentage, and the current retry attempt', async () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
     const processLog = join(tmpdir(), `ifnet-retry-${Date.now()}.log`);
     const harness = await createHttpHarness({
-      externalServices: createExternalServices(),
+      externalServices: createSuccessfulExternalServices(),
       workerEnvironment: {
         FAKE_DOWNLOAD_DELAY_MS: '400',
         FAKE_DOWNLOAD_FAIL_ATTEMPTS: '2',
@@ -321,7 +308,7 @@ describe('protected MP4 download', () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
     const descendantMarker = join(tmpdir(), `ifnet-descendant-${Date.now()}.txt`);
     const harness = await createHttpHarness({
-      externalServices: createExternalServices(),
+      externalServices: createSuccessfulExternalServices(),
       workerEnvironment: {
         FAKE_DESCENDANT_MARKER: descendantMarker,
         FAKE_DOWNLOAD_HANG: '1',
@@ -364,7 +351,7 @@ describe('protected MP4 download', () => {
   it('does not retry a process that cannot start and rejects cancellation after failure', async () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
     const harness = await createHttpHarness({
-      externalServices: createExternalServices(),
+      externalServices: createSuccessfulExternalServices(),
       workerEnvironment: {
         FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
         YT_DLP_PATH: join(fixtureDirectory, 'missing-yt-dlp'),
@@ -442,17 +429,6 @@ async function createPreviewToken(harness: HttpHarness, remoteAddress: string): 
   return preview.json().previewToken as string;
 }
 
-function createExternalServices() {
-  return {
-    inspectVideo: vi.fn(async () => createSuccessfulVideoInspection()),
-    now: vi.fn(() => Date.now()),
-    requestPinnedHttp: vi.fn(async () => ({ statusCode: 200 })),
-    resolveDns: vi.fn(async () => [{ address: '8.8.8.8', family: 4 as const }]),
-    runDownload: vi.fn(async () => ({ exitCode: 0 })),
-    runMerge: vi.fn(async () => ({ exitCode: 0 })),
-  };
-}
-
 async function waitForStatus(
   harness: HttpHarness,
   task: CreatedTask,
@@ -466,16 +442,6 @@ async function waitForStatus(
     `to reach ${status}`,
     (response) => response.statusCode === 200 && response.json().status === status,
   );
-}
-
-async function waitForTerminalStatus(
-  harness: HttpHarness,
-  task: CreatedTask,
-  remoteAddress: string,
-) {
-  return waitForTask(harness, task, remoteAddress, 'to finish', (response) => {
-    return response.statusCode === 200 && ['completed', 'failed'].includes(response.json().status);
-  });
 }
 
 async function waitForAttempt(
@@ -527,4 +493,27 @@ async function waitForTask(
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`Timed out waiting for task ${task.taskId} ${expectation}`);
+}
+
+async function startRefererProtectedMediaServer(requiredReferer: string): Promise<string> {
+  const server = createServer((request, response) => {
+    if (request.headers.referer !== requiredReferer) {
+      response.writeHead(403).end();
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'video/mp4' }).end('fake-downloaded-mp4');
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  mediaServers.push(server);
+  const address = server.address() as AddressInfo;
+  return `http://127.0.0.1:${address.port}/video.mp4`;
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
+  });
 }

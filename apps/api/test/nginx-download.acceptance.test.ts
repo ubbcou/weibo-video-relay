@@ -8,8 +8,8 @@ import { promisify } from 'node:util';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
-import { createSuccessfulVideoInspection } from './support/video-inspection.js';
 
 const execFileAsync = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL('../../../', import.meta.url));
@@ -32,14 +32,9 @@ describe('Nginx protected file delivery', () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
     let nowOffset = 0;
     const harness = await createHttpHarness({
-      externalServices: {
-        inspectVideo: vi.fn(async () => createSuccessfulVideoInspection()),
+      externalServices: createSuccessfulExternalServices({
         now: vi.fn(() => Date.now() + nowOffset),
-        requestPinnedHttp: vi.fn(async () => ({ statusCode: 200 })),
-        resolveDns: vi.fn(async () => [{ address: '8.8.8.8', family: 4 as const }]),
-        runDownload: vi.fn(async () => ({ exitCode: 0 })),
-        runMerge: vi.fn(async () => ({ exitCode: 0 })),
-      },
+      }),
       workerEnvironment: {
         FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
         YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),

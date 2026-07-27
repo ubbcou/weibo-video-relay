@@ -10,12 +10,7 @@ const outputPath = process.argv[outputFlag + 1];
 const refererFlag = process.argv.indexOf('--referer');
 const referer = process.argv[refererFlag + 1];
 const mediaUrl = process.argv.at(-1);
-if (
-  outputFlag < 0 ||
-  !outputPath ||
-  (process.env.FAKE_REQUIRED_REFERER && referer !== process.env.FAKE_REQUIRED_REFERER) ||
-  mediaUrl !== 'https://f.video.weibocdn.com/video.mp4'
-) {
+if (outputFlag < 0 || !outputPath || !mediaUrl) {
   process.exit(2);
 }
 
@@ -54,7 +49,15 @@ if (shouldFail) {
   process.stderr.write(`upstream-secret ${outputPath}\n`);
   process.exit(7);
 }
-await writeFile(outputPath, Buffer.from('fake-downloaded-mp4'));
+let downloadedMedia = Buffer.from('fake-downloaded-mp4');
+if (process.env.FAKE_FETCH_MEDIA === '1') {
+  const response = await fetch(mediaUrl, {
+    headers: referer ? { referer } : undefined,
+  });
+  if (!response.ok) process.exit(2);
+  downloadedMedia = Buffer.from(await response.arrayBuffer());
+}
+await writeFile(outputPath, downloadedMedia);
 if (process.env.FAKE_PROCESS_LOG) {
   await appendFile(process.env.FAKE_PROCESS_LOG, `download:end:${outputPath}\n`);
 }

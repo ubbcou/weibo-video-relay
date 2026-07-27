@@ -62,9 +62,6 @@ export interface ApiErrorResponse {
   quota?: PreviewQuota;
 }
 
-export type DownloadTaskStatus =
-  'queued' | 'downloading' | 'merging' | 'completed' | 'failed' | 'cancelled';
-
 export interface CreateDownloadTaskResponse {
   status: 'queued';
   taskId: string;
