@@ -1,8 +1,8 @@
 # IFNET Video Relay
 
-公开微博视频下载服务的 TypeScript 单仓。当前完成 Task 03：在安全微博链接解析与视频预览之上提供共享限额、全局并发保护和短期解析缓存。
+公开微博视频下载服务的 TypeScript 单仓。当前完成 Task 04：在安全微博链接解析与视频预览之上，通过 BullMQ 单并发生成受保护的 MP4 下载文件。
 
-当前页面可以解析公开微博视频，展示标题、封面、时长、最高可用画质、预计大小和剩余解析额度；下载任务由后续 Task 接入。
+当前页面可以解析公开微博视频，展示标题、封面、时长、最高可用画质、预计大小和剩余解析额度；确认后可创建任务、轮询排队/下载/合并状态，并在完成后下载 MP4。
 
 ## 环境要求
 
@@ -68,21 +68,23 @@ pnpm build
 
 ## 服务边界
 
-- `edge` 是唯一映射宿主机端口的容器，提供页面、API 代理和未来的受保护文件传输。
+- `edge` 是唯一映射宿主机端口的容器，提供页面、API 代理和 Nginx 内部 MP4 文件传输。
 - `api` 提供 `/api/health/live` 和 `/api/health/ready`。
 - `api` 通过 `POST /api/previews` 接收标准微博视频 URL 或 `t.cn` 短链接，逐跳完成域名、DNS 和连接目标校验后返回预览。
-- `worker` 当前只写入 Redis 心跳，后续接入 BullMQ 和下载进程。
+- `worker` 写入 Redis 心跳，并以 BullMQ 全局单并发调用 `yt-dlp` 下载、调用 `ffmpeg -c copy` 无损复用为 MP4。
 - `redis` 原子保存解析限额、全局并发租约、五分钟预览缓存和 Worker 心跳，不映射公网端口。
 - `storage-init` 只负责把共享下载卷交给非 root 的 Node.js 用户，完成后退出。
 - `downloads` 是 API、Worker 和 Nginx 共享的 Docker 卷；Nginx 以只读方式挂载。
 
 ## 测试边界
 
-主要测试边界是 Fastify HTTP API。`ExternalServices` 统一封装时钟、DNS、逐跳请求、下载进程和合并进程，测试可以逐项替换；生产默认实现对尚未接入的外部操作失败关闭。`createHttpHarness` 动态启动隔离 Redis、真实 Worker 和独立临时下载目录，通过实际 `checkReadiness` 组装 Fastify，并统一负责清理。快速回归测试另行覆盖 Redis 故障、Worker 心跳过期和下载目录不可用。
+主要测试边界是 Fastify HTTP API。`ExternalServices` 统一封装时钟、DNS 和逐跳请求，测试可以逐项替换。`createHttpHarness` 动态启动隔离 Redis、真实 BullMQ Worker 和独立临时下载目录，通过假 `yt-dlp`/`ffmpeg` 完成确定性的端到端 MP4 任务，并统一负责清理。快速回归测试另行覆盖 Redis 故障、Worker 心跳过期和下载目录不可用。
 
 预览接口只允许明确列出的微博域名，不接受用户信息、自定义端口或直接 IP；每个重定向目标都会重新解析并拒绝非公网地址，实际 HTTP 连接固定到该次已批准的 DNS 结果。预览凭证使用 `PREVIEW_TOKEN_SECRET` 加密认证，默认五分钟有效；生产环境必须替换示例密钥。
 
 每个来源 IP 每分钟最多解析 10 次、每个北京时间自然日最多 20 次，无效请求同样计数；全局最多同时执行两个真实解析，单次解析 20 秒超时。成功结果按规范化输入 URL 缓存五分钟，缓存命中仍消耗访客额度，但不重复访问微博。Nginx 会覆盖客户端传入的转发地址，API 只信任紧邻的一层反向代理，以免伪造来源绕过限额。
+
+创建任务只接受服务端加密认证的五分钟预览凭证，客户端不能覆盖格式、标题或媒体地址。任务 Token 绑定创建 IP；完成态轮询会设置仅限对应下载路径的 HttpOnly Cookie，下载 URL 不携带 Token。API 授权后只返回 `X-Accel-Redirect`，MP4 正文和 Range 续传由 Nginx 的 `internal` 位置处理。
 
 ## 项目文档
 

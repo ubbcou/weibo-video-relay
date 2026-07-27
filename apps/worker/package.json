@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@ifnet/contracts": "workspace:*",
+    "bullmq": "^5.81.2",
     "ioredis": "^5.11.1"
   }
 }

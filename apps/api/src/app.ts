@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 
 import type { PreviewQuota, PreviewSuccessResponse, ReadyHealthResponse } from '@ifnet/contracts';
 
 import type { ExternalServices } from './runtime/external-services.js';
+import type { DownloadTaskService } from './download/task-service.js';
 import {
   PREVIEW_CACHE_TTL_MS,
   PREVIEW_RESOLUTION_TIMEOUT_MS,
@@ -19,11 +20,13 @@ import {
   createMemoryPreviewProtectionStore,
   type PreviewProtectionStore,
 } from './preview/preview-protection.js';
+import { PreviewTokenError, verifyPreviewToken } from './preview/preview-token.js';
 
 export interface AppDependencies {
   checkReadiness: () => Promise<ReadyHealthResponse['checks']>;
   externalServices: ExternalServices;
   logger?: boolean;
+  downloadTasks?: DownloadTaskService;
   previewProtection?: PreviewProtectionStore;
   previewTokenSecret?: string;
 }
@@ -32,6 +35,11 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
   const app = Fastify({ logger: dependencies.logger ?? false, trustProxy: 1 });
   const previewProtection = dependencies.previewProtection ?? createMemoryPreviewProtectionStore();
   app.decorate('externalServices', dependencies.externalServices);
+
+  if (dependencies.downloadTasks) {
+    app.addHook('onReady', async () => dependencies.downloadTasks?.start());
+    app.addHook('onClose', async () => dependencies.downloadTasks?.close());
+  }
 
   app.get('/api/health/live', async () => ({
     service: 'api' as const,
@@ -174,7 +182,135 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
     }
   });
 
+  app.post<{ Body: { previewToken?: unknown } }>('/api/tasks', async (request, reply) => {
+    if (!dependencies.downloadTasks) {
+      return reply.code(503).send({
+        error: { code: 'DOWNLOAD_QUEUE_UNAVAILABLE', message: '下载服务暂不可用，请稍后重试。' },
+      });
+    }
+
+    const tokenSecret = dependencies.previewTokenSecret ?? 'development-preview-token-secret';
+    try {
+      if (typeof request.body?.previewToken !== 'string') throw new PreviewTokenError('invalid');
+      const now = dependencies.externalServices.now();
+      const preview = verifyPreviewToken(request.body.previewToken, tokenSecret, now);
+      const task = await dependencies.downloadTasks.createTask({
+        clientIp: request.ip,
+        now,
+        preview,
+      });
+      return reply.code(201).send(task);
+    } catch (error) {
+      if (error instanceof PreviewTokenError) {
+        const expired = error.failure === 'expired';
+        return reply.code(401).send({
+          error: {
+            code: expired ? 'PREVIEW_TOKEN_EXPIRED' : 'INVALID_PREVIEW_TOKEN',
+            message: expired ? '预览已过期，请重新解析视频。' : '预览凭证无效，请重新解析视频。',
+          },
+        });
+      }
+      return reply.code(503).send({
+        error: { code: 'DOWNLOAD_QUEUE_UNAVAILABLE', message: '下载服务暂不可用，请稍后重试。' },
+      });
+    }
+  });
+
+  app.get<{ Params: { taskId: string } }>('/api/tasks/:taskId', async (request, reply) => {
+    if (!dependencies.downloadTasks) {
+      return reply.code(503).send({
+        error: { code: 'DOWNLOAD_QUEUE_UNAVAILABLE', message: '下载服务暂不可用，请稍后重试。' },
+      });
+    }
+    const taskToken = readBearerToken(request.headers.authorization);
+    if (!taskToken) {
+      return reply.code(401).send({
+        error: { code: 'TASK_UNAUTHORIZED', message: '任务授权无效或已过期。' },
+      });
+    }
+
+    const task = await dependencies.downloadTasks.getTask({
+      clientIp: request.ip,
+      now: dependencies.externalServices.now(),
+      taskId: request.params.taskId,
+      taskToken,
+    });
+    if (!task) {
+      return reply.code(401).send({
+        error: { code: 'TASK_UNAUTHORIZED', message: '任务授权无效或已过期。' },
+      });
+    }
+    if (task.status === 'completed') {
+      const maxAge = Math.max(
+        0,
+        Math.ceil((Date.parse(task.expiresAt) - dependencies.externalServices.now()) / 1_000),
+      );
+      reply.header(
+        'Set-Cookie',
+        `task_token=${taskToken}; HttpOnly; SameSite=Strict; Path=/api/tasks/${request.params.taskId}/download; Max-Age=${maxAge}`,
+      );
+    }
+    return reply.code(200).send(task);
+  });
+
+  app.get<{ Params: { taskId: string } }>('/api/tasks/:taskId/download', async (request, reply) => {
+    if (!dependencies.downloadTasks) {
+      return reply.code(503).send({
+        error: {
+          code: 'DOWNLOAD_QUEUE_UNAVAILABLE',
+          message: '下载服务暂不可用，请稍后重试。',
+        },
+      });
+    }
+    const taskToken =
+      readBearerToken(request.headers.authorization) ?? readTaskTokenCookie(request.headers.cookie);
+    if (!taskToken) return sendTaskUnauthorized(reply);
+
+    const download = await dependencies.downloadTasks.authorizeDownload({
+      clientIp: request.ip,
+      now: dependencies.externalServices.now(),
+      taskId: request.params.taskId,
+      taskToken,
+    });
+    if (!download) return sendTaskUnauthorized(reply);
+
+    return reply
+      .header('Cache-Control', 'private, no-store')
+      .header('Content-Disposition', createContentDisposition(download.fileName))
+      .header('Content-Type', 'video/mp4')
+      .header('X-Accel-Redirect', download.internalPath)
+      .code(200)
+      .send();
+  });
+
   return app;
+}
+
+function readBearerToken(authorization: string | undefined): string | undefined {
+  const match = authorization?.match(/^Bearer ([A-Za-z0-9_-]+)$/);
+  return match?.[1];
+}
+
+function readTaskTokenCookie(cookie: string | undefined): string | undefined {
+  return cookie
+    ?.split(';')
+    .map((part) => part.trim())
+    .find((part) => part.startsWith('task_token='))
+    ?.slice('task_token='.length);
+}
+
+function createContentDisposition(fileName: string): string {
+  const encoded = encodeURIComponent(fileName).replace(
+    /[!'()*]/g,
+    (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `attachment; filename="weibo-video.mp4"; filename*=UTF-8''${encoded}`;
+}
+
+function sendTaskUnauthorized(reply: FastifyReply) {
+  return reply.code(401).send({
+    error: { code: 'TASK_UNAUTHORIZED', message: '任务授权无效或已过期。' },
+  });
 }
 
 function createCachedPreviewResponse(

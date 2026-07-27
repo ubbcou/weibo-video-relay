@@ -1,5 +1,7 @@
 FROM node:22-alpine
 
+RUN apk add --no-cache ffmpeg yt-dlp
+
 RUN corepack enable && corepack prepare pnpm@10.15.1 --activate
 
 WORKDIR /app

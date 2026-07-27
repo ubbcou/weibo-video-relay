@@ -1,4 +1,3 @@
-import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
 
 import type { ApiErrorResponse, PreviewErrorCode, PreviewSuccessResponse } from '@ifnet/contracts';
@@ -12,6 +11,7 @@ import {
 import { resolvePublicAddresses, SafeDnsError } from '../runtime/safe-dns.js';
 import { isWeiboVisitorRedirect } from '../runtime/weibo-inspector.js';
 import { PREVIEW_RESOLUTION_TIMEOUT_MS, PREVIEW_TOKEN_TTL_MS } from './preview-constants.js';
+import { signPreviewToken } from './preview-token.js';
 
 const MAX_BYTES = 500 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
@@ -128,9 +128,12 @@ export function createPreviewFromCache(
   const previewToken = signPreviewToken(
     {
       expiresAt,
+      estimatedBytes: preview.estimatedBytes,
       formatId: preview.formatId,
       mediaUrl: preview.mediaUrl,
+      resolution: preview.resolution,
       sourceUrl: preview.sourceUrl,
+      title: preview.title,
       videoId: preview.videoId,
     },
     tokenSecret,
@@ -279,16 +282,6 @@ function selectFormat(formats: readonly VideoFormat[]): VideoFormat {
   );
   if (!selected) throw new PreviewError('VIDEO_TOO_LARGE', 422);
   return selected;
-}
-
-function signPreviewToken(payload: object, secret: string): string {
-  const nonce = randomBytes(12);
-  const key = createHash('sha256').update(secret).digest();
-  const cipher = createCipheriv('aes-256-gcm', key, nonce);
-  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(payload)), cipher.final()]);
-  return [nonce, ciphertext, cipher.getAuthTag()]
-    .map((part) => part.toString('base64url'))
-    .join('.');
 }
 
 function normalizeError(error: unknown): PreviewError {

@@ -4,6 +4,7 @@ import process from 'node:process';
 import { Redis } from 'ioredis';
 
 import { buildApp } from './app.js';
+import { createBullDownloadTaskService } from './download/task-service.js';
 import { createRedisPreviewProtectionStore } from './preview/preview-protection.js';
 import { createProductionExternalServices } from './runtime/production-external-services.js';
 import { createReadinessCheck } from './runtime/readiness.js';
@@ -21,6 +22,7 @@ const redis = new Redis(redisUrl, {
   connectTimeout: 2_000,
   maxRetriesPerRequest: 1,
 });
+const downloadTasks = createBullDownloadTaskService(redis);
 const app = buildApp({
   checkReadiness: createReadinessCheck({
     downloadsDirectory,
@@ -29,6 +31,7 @@ const app = buildApp({
     redis,
   }),
   externalServices: createProductionExternalServices(),
+  downloadTasks,
   logger: true,
   previewProtection: createRedisPreviewProtectionStore(redis),
   previewTokenSecret,

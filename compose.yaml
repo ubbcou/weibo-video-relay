@@ -62,6 +62,7 @@ services:
     restart: unless-stopped
     environment:
       REDIS_URL: redis://redis:6379
+      DOWNLOAD_DIR: /data/downloads
       WORKER_HEARTBEAT_KEY: worker:heartbeat
     volumes:
       - downloads:/data/downloads

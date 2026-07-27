@@ -13,6 +13,7 @@ import type { FastifyInstance } from 'fastify';
 import { Redis } from 'ioredis';
 
 import { buildApp } from '../../src/app.js';
+import { createBullDownloadTaskService } from '../../src/download/task-service.js';
 import { createRedisPreviewProtectionStore } from '../../src/preview/preview-protection.js';
 import type { ExternalServices } from '../../src/runtime/external-services.js';
 import { createReadinessCheck } from '../../src/runtime/readiness.js';
@@ -22,6 +23,7 @@ const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 
 export interface HttpHarnessOptions {
   externalServices: ExternalServices;
+  workerEnvironment?: Readonly<Record<string, string>>;
 }
 
 export interface HttpHarness {
@@ -52,15 +54,22 @@ async function startRedis(containerName: string): Promise<string> {
   return `redis://127.0.0.1:${match[1]}`;
 }
 
-function startWorker(redisUrl: string, heartbeatKey: string): ChildProcess {
+function startWorker(
+  redisUrl: string,
+  heartbeatKey: string,
+  downloadsDirectory: string,
+  workerEnvironment: Readonly<Record<string, string>> = {},
+): ChildProcess {
   return spawn(process.execPath, [join(repositoryRoot, 'apps/worker/dist/index.js')], {
     cwd: repositoryRoot,
     env: {
       ...process.env,
       REDIS_URL: redisUrl,
+      DOWNLOAD_DIR: downloadsDirectory,
       WORKER_HEARTBEAT_INTERVAL_MS: '100',
       WORKER_HEARTBEAT_KEY: heartbeatKey,
       WORKER_HEARTBEAT_TTL_MS: '5000',
+      ...workerEnvironment,
     },
     stdio: 'ignore',
   });
@@ -183,14 +192,16 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
           redis: client,
         }),
         externalServices,
+        downloadTasks: createBullDownloadTaskService(client),
         previewProtection: createRedisPreviewProtectionStore(client),
         previewTokenSecret: 'test-preview-token-secret',
       });
+      await additionalApp.ready();
       additionalApps.push(additionalApp);
       return additionalApp;
     };
 
-    worker = startWorker(redisUrl, heartbeatKey);
+    worker = startWorker(redisUrl, heartbeatKey, downloadsDirectory, options.workerEnvironment);
     await waitForWorker(redis, heartbeatKey, worker);
 
     app = buildApp({
@@ -202,6 +213,7 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
         redis,
       }),
       externalServices: options.externalServices,
+      downloadTasks: createBullDownloadTaskService(redis),
       previewProtection: createRedisPreviewProtectionStore(redis),
       previewTokenSecret: 'test-preview-token-secret',
     });

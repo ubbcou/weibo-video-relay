@@ -344,6 +344,37 @@ h1 span {
   border-bottom: 1px solid #aebfba;
 }
 
+.create-task-button,
+.task-message {
+  margin-top: 22px;
+}
+
+.task-message {
+  padding: 16px;
+  border: 1px solid #aebfba;
+  background: rgba(232, 239, 237, 0.72);
+}
+
+.task-message.is-processing,
+.task-message.is-complete {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 7px 10px;
+  align-items: center;
+}
+
+.task-message.is-processing > span,
+.task-message.is-complete > span {
+  grid-column: 2;
+  color: #687b82;
+  font-size: 12px;
+}
+
+.task-message.is-complete .ant-btn {
+  grid-column: 1 / -1;
+  margin-top: 9px;
+}
+
 .ticket-copy dl div {
   padding: 18px 8px 18px 0;
 }

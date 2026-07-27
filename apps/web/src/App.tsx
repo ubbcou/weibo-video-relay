@@ -1,7 +1,10 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 
 import type {
   ApiErrorResponse,
+  CreateDownloadTaskResponse,
+  DownloadApiErrorResponse,
+  DownloadTaskResponse,
   PreviewErrorCode,
   PreviewQuota,
   PreviewSuccessResponse,
@@ -16,16 +19,60 @@ type PreviewState =
   | { code?: PreviewErrorCode; message: string; status: 'error' }
   | { preview: PreviewSuccessResponse; status: 'success' };
 
+type TaskState =
+  | { status: 'idle' }
+  | { status: 'creating' }
+  | { message: string; status: 'error' }
+  | { task: DownloadTaskResponse; taskToken: string; status: 'created' };
+
 export function App() {
   const [url, setUrl] = useState('');
   const [state, setState] = useState<PreviewState>({ status: 'idle' });
   const [quota, setQuota] = useState<PreviewQuota>();
+  const [taskState, setTaskState] = useState<TaskState>({ status: 'idle' });
+
+  useEffect(() => {
+    if (
+      taskState.status !== 'created' ||
+      taskState.task.status === 'completed' ||
+      taskState.task.status === 'failed'
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await fetch(`/api/tasks/${taskState.task.taskId}`, {
+          headers: { authorization: `Bearer ${taskState.taskToken}` },
+        });
+        const result = (await response.json()) as DownloadTaskResponse | DownloadApiErrorResponse;
+        if (cancelled) return;
+        if (!response.ok || 'error' in result) {
+          setTaskState({
+            message: 'error' in result ? result.error.message : '任务状态暂时无法获取。',
+            status: 'error',
+          });
+          return;
+        }
+        setTaskState({ task: result, taskToken: taskState.taskToken, status: 'created' });
+      } catch {
+        if (!cancelled) setTaskState({ message: '任务状态暂时无法获取。', status: 'error' });
+      }
+    }, 2_000);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [taskState]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (url.trim() === '' || state.status === 'loading') return;
 
     setState({ status: 'loading' });
+    setTaskState({ status: 'idle' });
     try {
       const response = await fetch('/api/previews', {
         body: JSON.stringify({ url: url.trim() }),
@@ -49,6 +96,34 @@ export function App() {
       setState({ preview: result, status: 'success' });
     } catch {
       setState({ message: '暂时无法连接解析服务，请检查网络后重试。', status: 'error' });
+    }
+  }
+
+  async function handleCreateTask(preview: PreviewSuccessResponse) {
+    if (taskState.status === 'creating') return;
+    setTaskState({ status: 'creating' });
+    try {
+      const response = await fetch('/api/tasks', {
+        body: JSON.stringify({ previewToken: preview.previewToken }),
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+      });
+      const result = (await response.json()) as
+        CreateDownloadTaskResponse | DownloadApiErrorResponse;
+      if (!response.ok || 'error' in result) {
+        setTaskState({
+          message: 'error' in result ? result.error.message : '下载任务创建失败，请稍后重试。',
+          status: 'error',
+        });
+        return;
+      }
+      setTaskState({
+        task: { status: result.status, taskId: result.taskId },
+        taskToken: result.taskToken,
+        status: 'created',
+      });
+    } catch {
+      setTaskState({ message: '暂时无法连接下载服务，请稍后重试。', status: 'error' });
     }
   }
 
@@ -124,7 +199,13 @@ export function App() {
             {state.status === 'idle' ? <EmptyTicket /> : null}
             {state.status === 'loading' ? <LoadingTicket /> : null}
             {state.status === 'error' ? <EmptyTicket failed /> : null}
-            {state.status === 'success' ? <PreviewTicket preview={state.preview} /> : null}
+            {state.status === 'success' ? (
+              <PreviewTicket
+                onCreateTask={() => void handleCreateTask(state.preview)}
+                preview={state.preview}
+                taskState={taskState}
+              />
+            ) : null}
           </div>
         </section>
 
@@ -196,7 +277,15 @@ function LoadingTicket() {
   );
 }
 
-function PreviewTicket({ preview }: { preview: PreviewSuccessResponse }) {
+function PreviewTicket({
+  onCreateTask,
+  preview,
+  taskState,
+}: {
+  onCreateTask: () => void;
+  preview: PreviewSuccessResponse;
+  taskState: TaskState;
+}) {
   return (
     <article className="preview-ticket">
       <div className="ticket-status">
@@ -225,8 +314,73 @@ function PreviewTicket({ preview }: { preview: PreviewSuccessResponse }) {
         {!preview.sizeKnown ? (
           <p className="runtime-note">大小暂不可知，生成文件时仍会强制校验 500 MB 上限。</p>
         ) : null}
+        <TaskAction onCreateTask={onCreateTask} taskState={taskState} />
       </div>
     </article>
+  );
+}
+
+function TaskAction({
+  onCreateTask,
+  taskState,
+}: {
+  onCreateTask: () => void;
+  taskState: TaskState;
+}) {
+  if (taskState.status === 'idle' || taskState.status === 'creating') {
+    return (
+      <Button
+        block
+        className="create-task-button"
+        loading={taskState.status === 'creating'}
+        onClick={onCreateTask}
+        size="large"
+        type="primary"
+      >
+        生成下载文件
+      </Button>
+    );
+  }
+  if (taskState.status === 'error') {
+    return <Alert className="task-message" description={taskState.message} showIcon type="error" />;
+  }
+
+  const task = taskState.task;
+  if (task.status === 'completed') {
+    return (
+      <div className="task-message is-complete">
+        <strong>MP4 已生成</strong>
+        <span>
+          {formatBytes(task.fileSize)} · {formatResetTime(task.expiresAt)} 前可下载
+        </span>
+        <Button block href={task.downloadUrl} size="large" type="primary">
+          下载 MP4
+        </Button>
+      </div>
+    );
+  }
+  if (task.status === 'failed') {
+    return (
+      <Alert className="task-message" description={task.error.message} showIcon type="error" />
+    );
+  }
+
+  const label =
+    task.status === 'queued'
+      ? '任务正在排队'
+      : task.status === 'downloading'
+        ? '正在下载视频'
+        : '正在无损合并 MP4';
+  return (
+    <div className="task-message is-processing" aria-live="polite">
+      <Spin size="small" />
+      <strong>{label}</strong>
+      {'downloadedBytes' in task && task.downloadedBytes > 0 ? (
+        <span>已处理 {formatBytes(task.downloadedBytes)}</span>
+      ) : (
+        <span>页面会自动刷新任务状态。</span>
+      )}
+    </div>
   );
 }
 
