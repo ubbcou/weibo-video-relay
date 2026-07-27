@@ -184,9 +184,7 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
 
   app.post<{ Body: { previewToken?: unknown } }>('/api/tasks', async (request, reply) => {
     if (!dependencies.downloadTasks) {
-      return reply.code(503).send({
-        error: { code: 'DOWNLOAD_QUEUE_UNAVAILABLE', message: '下载服务暂不可用，请稍后重试。' },
-      });
+      return sendDownloadUnavailable(reply);
     }
 
     const tokenSecret = dependencies.previewTokenSecret ?? 'development-preview-token-secret';
@@ -210,17 +208,13 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
           },
         });
       }
-      return reply.code(503).send({
-        error: { code: 'DOWNLOAD_QUEUE_UNAVAILABLE', message: '下载服务暂不可用，请稍后重试。' },
-      });
+      return sendDownloadUnavailable(reply);
     }
   });
 
   app.get<{ Params: { taskId: string } }>('/api/tasks/:taskId', async (request, reply) => {
     if (!dependencies.downloadTasks) {
-      return reply.code(503).send({
-        error: { code: 'DOWNLOAD_QUEUE_UNAVAILABLE', message: '下载服务暂不可用，请稍后重试。' },
-      });
+      return sendDownloadUnavailable(reply);
     }
     const taskToken = readBearerToken(request.headers.authorization);
     if (!taskToken) {
@@ -255,12 +249,7 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
 
   app.get<{ Params: { taskId: string } }>('/api/tasks/:taskId/download', async (request, reply) => {
     if (!dependencies.downloadTasks) {
-      return reply.code(503).send({
-        error: {
-          code: 'DOWNLOAD_QUEUE_UNAVAILABLE',
-          message: '下载服务暂不可用，请稍后重试。',
-        },
-      });
+      return sendDownloadUnavailable(reply);
     }
     const taskToken =
       readBearerToken(request.headers.authorization) ?? readTaskTokenCookie(request.headers.cookie);
@@ -310,6 +299,12 @@ function createContentDisposition(fileName: string): string {
 function sendTaskUnauthorized(reply: FastifyReply) {
   return reply.code(401).send({
     error: { code: 'TASK_UNAUTHORIZED', message: '任务授权无效或已过期。' },
+  });
+}
+
+function sendDownloadUnavailable(reply: FastifyReply) {
+  return reply.code(503).send({
+    error: { code: 'DOWNLOAD_QUEUE_UNAVAILABLE', message: '下载服务暂不可用，请稍后重试。' },
   });
 }
 

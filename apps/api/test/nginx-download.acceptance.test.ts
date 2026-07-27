@@ -30,10 +30,11 @@ afterEach(async () => {
 describe('Nginx protected file delivery', () => {
   it('rejects the internal path and serves authorized MP4 byte ranges', async () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
+    let nowOffset = 0;
     const harness = await createHttpHarness({
       externalServices: {
         inspectVideo: vi.fn(async () => createSuccessfulVideoInspection()),
-        now: vi.fn(() => Date.now()),
+        now: vi.fn(() => Date.now() + nowOffset),
         requestPinnedHttp: vi.fn(async () => ({ statusCode: 200 })),
         resolveDns: vi.fn(async () => [{ address: '8.8.8.8', family: 4 as const }]),
         runDownload: vi.fn(async () => ({ exitCode: 0 })),
@@ -88,6 +89,26 @@ describe('Nginx protected file delivery', () => {
       "filename*=UTF-8''%E6%B5%8B%E8%AF%95%E8%A7%86%E9%A2%91.mp4",
     );
     expect(await ranged.text()).toBe('fake');
+
+    const wrongIpTaskResponse = await harness.app.inject({
+      method: 'POST',
+      payload: { previewToken: preview.previewToken },
+      remoteAddress: '203.0.113.250',
+      url: '/api/tasks',
+    });
+    expect(wrongIpTaskResponse.statusCode).toBe(201);
+    const wrongIpTask = wrongIpTaskResponse.json() as { taskId: string; taskToken: string };
+    await waitForInjectedCompletion(harness, wrongIpTask, '203.0.113.250');
+    const wrongIp = await fetch(`${nginx.origin}/api/tasks/${wrongIpTask.taskId}/download`, {
+      headers: { authorization: `Bearer ${wrongIpTask.taskToken}` },
+    });
+    expect(wrongIp.status).toBe(401);
+
+    nowOffset = 30 * 60 * 1_000 + 1;
+    const expired = await fetch(`${nginx.origin}/api/tasks/${task.taskId}/download`, {
+      headers: { cookie: taskCookie },
+    });
+    expect(expired.status).toBe(401);
   }, 45_000);
 });
 
@@ -149,6 +170,24 @@ async function waitForCompletion(
       if (!cookie) throw new Error('Completed task did not set its download cookie');
       return cookie;
     }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for task ${task.taskId}`);
+}
+
+async function waitForInjectedCompletion(
+  harness: HttpHarness,
+  task: { taskId: string; taskToken: string },
+  remoteAddress: string,
+): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const response = await harness.app.inject({
+      headers: { authorization: `Bearer ${task.taskToken}` },
+      method: 'GET',
+      remoteAddress,
+      url: `/api/tasks/${task.taskId}`,
+    });
+    if (response.statusCode === 200 && response.json().status === 'completed') return;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`Timed out waiting for task ${task.taskId}`);

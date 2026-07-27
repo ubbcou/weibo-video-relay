@@ -61,12 +61,10 @@ async function processDownload(
     await runProcess(options.ytDlpPath, [
       '--no-playlist',
       '--no-part',
-      '--format',
-      job.data.preview.formatId,
       '--output',
       sourcePath,
       '--',
-      job.data.preview.sourceUrl,
+      job.data.preview.mediaUrl,
     ]);
     const downloaded = await stat(sourcePath);
 

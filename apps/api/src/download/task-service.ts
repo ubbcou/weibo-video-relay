@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 
-import { Queue } from 'bullmq';
+import { Queue, type Job } from 'bullmq';
 import type { Redis } from 'ioredis';
 
 import {
@@ -8,6 +8,7 @@ import {
   type DownloadJobData,
   type DownloadJobProgress,
   type DownloadJobResult,
+  type DownloadTaskResponse,
 } from '@ifnet/contracts';
 
 import type { PreviewTokenPayload } from '../preview/preview-token.js';
@@ -18,28 +19,7 @@ export interface CreatedDownloadTask {
   taskToken: string;
 }
 
-export type DownloadTaskSnapshot =
-  | {
-      downloadedBytes: number;
-      status: 'downloading' | 'merging';
-      taskId: string;
-    }
-  | {
-      status: 'queued';
-      taskId: string;
-    }
-  | {
-      downloadUrl: string;
-      expiresAt: string;
-      fileSize: number;
-      status: 'completed';
-      taskId: string;
-    }
-  | {
-      error: { code: 'DOWNLOAD_FAILED'; message: string };
-      status: 'failed';
-      taskId: string;
-    };
+export type DownloadTaskSnapshot = DownloadTaskResponse;
 
 export interface AuthorizedDownload {
   expiresAt: number;
@@ -47,25 +27,22 @@ export interface AuthorizedDownload {
   internalPath: string;
 }
 
+interface TaskAuthorizationInput {
+  clientIp: string;
+  now: number;
+  taskId: string;
+  taskToken: string;
+}
+
 export interface DownloadTaskService {
-  authorizeDownload: (input: {
-    clientIp: string;
-    now: number;
-    taskId: string;
-    taskToken: string;
-  }) => Promise<AuthorizedDownload | null>;
+  authorizeDownload: (input: TaskAuthorizationInput) => Promise<AuthorizedDownload | null>;
   close: () => Promise<void>;
   createTask: (input: {
     clientIp: string;
     now: number;
     preview: PreviewTokenPayload;
   }) => Promise<CreatedDownloadTask>;
-  getTask: (input: {
-    clientIp: string;
-    now: number;
-    taskId: string;
-    taskToken: string;
-  }) => Promise<DownloadTaskSnapshot | null>;
+  getTask: (input: TaskAuthorizationInput) => Promise<DownloadTaskSnapshot | null>;
   start: () => Promise<void>;
 }
 
@@ -78,17 +55,11 @@ export function createBullDownloadTaskService(
   });
 
   return {
-    authorizeDownload: async ({ clientIp, now, taskId, taskToken }) => {
-      const job = await queue.getJob(taskId);
-      if (
-        !job ||
-        job.data.clientIp !== clientIp ||
-        !taskTokensMatch(job.data.tokenHash, taskToken)
-      ) {
-        return null;
-      }
+    authorizeDownload: async (input) => {
+      const job = await getAuthorizedJob(queue, input);
+      if (!job) return null;
       const state = await job.getState();
-      if (state !== 'completed' || !job.returnvalue || job.returnvalue.expiresAt <= now) {
+      if (state !== 'completed' || !job.returnvalue || job.returnvalue.expiresAt <= input.now) {
         return null;
       }
       return {
@@ -115,32 +86,26 @@ export function createBullDownloadTaskService(
       );
       return { status: 'queued', taskId, taskToken };
     },
-    getTask: async ({ clientIp, now, taskId, taskToken }) => {
-      const job = await queue.getJob(taskId);
-      if (
-        !job ||
-        job.data.clientIp !== clientIp ||
-        !taskTokensMatch(job.data.tokenHash, taskToken)
-      ) {
-        return null;
-      }
+    getTask: async (input) => {
+      const job = await getAuthorizedJob(queue, input);
+      if (!job) return null;
 
       const state = await job.getState();
       if (state === 'completed' && job.returnvalue) {
-        if (job.returnvalue.expiresAt <= now) return null;
+        if (job.returnvalue.expiresAt <= input.now) return null;
         return {
-          downloadUrl: `/api/tasks/${taskId}/download`,
+          downloadUrl: `/api/tasks/${input.taskId}/download`,
           expiresAt: new Date(job.returnvalue.expiresAt).toISOString(),
           fileSize: job.returnvalue.fileSize,
           status: 'completed',
-          taskId,
+          taskId: input.taskId,
         };
       }
       if (state === 'failed') {
         return {
           error: { code: 'DOWNLOAD_FAILED', message: '视频生成失败，请稍后重新创建任务。' },
           status: 'failed',
-          taskId,
+          taskId: input.taskId,
         };
       }
       if (state === 'active') {
@@ -148,10 +113,10 @@ export function createBullDownloadTaskService(
         return {
           downloadedBytes: Number(progress.downloadedBytes ?? 0),
           status: progress.status === 'merging' ? 'merging' : 'downloading',
-          taskId,
+          taskId: input.taskId,
         };
       }
-      return { status: 'queued', taskId };
+      return { status: 'queued', taskId: input.taskId };
     },
     start: async () => {
       await queue.setGlobalConcurrency(1);
@@ -169,4 +134,19 @@ function taskTokensMatch(expectedHash: string, token: string): boolean {
   const expected = Buffer.from(expectedHash);
   const actual = Buffer.from(actualHash);
   return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
+
+async function getAuthorizedJob(
+  queue: Queue<DownloadJobData, DownloadJobResult, 'download'>,
+  input: TaskAuthorizationInput,
+): Promise<Job<DownloadJobData, DownloadJobResult, 'download'> | null> {
+  const job = await queue.getJob(input.taskId);
+  if (
+    !job ||
+    job.data.clientIp !== input.clientIp ||
+    !taskTokensMatch(job.data.tokenHash, input.taskToken)
+  ) {
+    return null;
+  }
+  return job;
 }

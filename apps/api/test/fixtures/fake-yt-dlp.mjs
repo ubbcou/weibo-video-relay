@@ -6,7 +6,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const outputFlag = process.argv.indexOf('--output');
 const outputPath = process.argv[outputFlag + 1];
-if (outputFlag < 0 || !outputPath) process.exit(2);
+const mediaUrl = process.argv.at(-1);
+if (outputFlag < 0 || !outputPath || mediaUrl !== 'https://f.video.weibocdn.com/video.mp4') {
+  process.exit(2);
+}
 
 if (process.env.FAKE_PROCESS_LOG) {
   await appendFile(process.env.FAKE_PROCESS_LOG, `download:start:${outputPath}\n`);
