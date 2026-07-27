@@ -12,6 +12,8 @@ import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
 import { Redis } from 'ioredis';
 
+import type { DownloadAccountingStore } from '@ifnet/download-accounting';
+
 import { buildApp } from '../../src/app.js';
 import { createBullDownloadTaskService } from '../../src/download/task-service.js';
 import { createRedisPreviewProtectionStore } from '../../src/preview/preview-protection.js';
@@ -22,6 +24,7 @@ const execFileAsync = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 
 export interface HttpHarnessOptions {
+  createDownloadAccounting?: (redis: Redis) => DownloadAccountingStore;
   externalServices: ExternalServices;
   workerEnvironment?: Readonly<Record<string, string>>;
 }
@@ -29,10 +32,12 @@ export interface HttpHarnessOptions {
 export interface HttpHarness {
   app: FastifyInstance;
   close: () => Promise<void>;
+  crashWorker: () => Promise<void>;
   createApi: (externalServices: ExternalServices) => Promise<FastifyInstance>;
   downloadsDirectory: string;
   externalServices: ExternalServices;
   redisUrl: string;
+  restartWorker: () => Promise<void>;
   workerPid: number;
 }
 
@@ -91,7 +96,7 @@ async function waitForWorker(
 }
 
 async function stopWorker(worker: ChildProcess | undefined): Promise<void> {
-  if (!worker || worker.exitCode !== null) return;
+  if (!worker || worker.exitCode !== null || worker.signalCode !== null) return;
 
   const exited = once(worker, 'exit');
   worker.kill('SIGTERM');
@@ -192,7 +197,11 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
           redis: client,
         }),
         externalServices,
-        downloadTasks: createBullDownloadTaskService(client),
+        downloadTasks: createBullDownloadTaskService(
+          client,
+          undefined,
+          options.createDownloadAccounting?.(client),
+        ),
         previewProtection: createRedisPreviewProtectionStore(client),
         previewTokenSecret: 'test-preview-token-secret',
       });
@@ -213,20 +222,41 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
         redis,
       }),
       externalServices: options.externalServices,
-      downloadTasks: createBullDownloadTaskService(redis),
+      downloadTasks: createBullDownloadTaskService(
+        redis,
+        undefined,
+        options.createDownloadAccounting?.(redis),
+      ),
       previewProtection: createRedisPreviewProtectionStore(redis),
       previewTokenSecret: 'test-preview-token-secret',
     });
 
     if (worker.pid === undefined) throw new Error('Test worker did not start');
 
+    const crashWorker = async (): Promise<void> => {
+      if (!worker || worker.exitCode !== null || worker.signalCode !== null) return;
+      const exited = once(worker, 'exit');
+      worker.kill('SIGKILL');
+      await exited;
+      await redis!.del(heartbeatKey);
+    };
+
+    const restartWorker = async (): Promise<void> => {
+      await stopWorker(worker);
+      await redis!.del(heartbeatKey);
+      worker = startWorker(redisUrl, heartbeatKey, downloadsDirectory, options.workerEnvironment);
+      await waitForWorker(redis!, heartbeatKey, worker);
+    };
+
     return {
       app,
       close,
+      crashWorker,
       createApi,
       downloadsDirectory,
       externalServices: options.externalServices,
       redisUrl,
+      restartWorker,
       workerPid: worker.pid,
     };
   } catch (error) {

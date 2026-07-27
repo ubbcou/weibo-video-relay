@@ -1,10 +1,12 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Redis } from 'ioredis';
+
+import { createRedisDownloadAccountingStore } from '@ifnet/download-accounting';
 
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
@@ -71,6 +73,73 @@ describe('download usage quotas', () => {
         message: '今天的下载任务次数已用完，请在额度重置后重试。',
       },
       quota: { dailyRemaining: 0, minuteRemaining: 5 },
+    });
+  });
+
+  it('reconciles an expired admission left behind before BullMQ enqueue', async () => {
+    const now = Date.now();
+    const clientIp = '203.0.113.72';
+    const harness = await createQuotaHarness(() => now);
+    harnesses.push(harness);
+    const redis = new Redis(harness.redisUrl, { maxRetriesPerRequest: 1 });
+    const accounting = createRedisDownloadAccountingStore(redis);
+    try {
+      const admission = await accounting.admit({
+        cacheKey: 'abandoned-video:mp4-1080p',
+        clientIp,
+        estimatedBytes: 120 * 1024 ** 2,
+        now,
+        pendingExpiresAt: Date.now() - 1,
+        taskId: randomUUID(),
+      });
+      expect(admission.allowed).toBe(true);
+      expect((await accounting.getQuota(clientIp, now)).globalBytesRemaining).toBe(
+        10 * 1024 ** 3 - 120 * 1024 ** 2,
+      );
+
+      expect(await getQuota(harness, clientIp)).toMatchObject({
+        dailyRemaining: 5,
+        globalBytesRemaining: 10 * 1024 ** 3,
+        minuteRemaining: 5,
+      });
+    } finally {
+      redis.disconnect();
+    }
+  });
+
+  it('keeps a real queued task when admission confirmation returns an ambiguous failure', async () => {
+    const now = Date.now();
+    const clientIp = '203.0.113.73';
+    let commitAttempts = 0;
+    const harness = await createHttpHarness({
+      createDownloadAccounting: (redis) => {
+        const delegate = createRedisDownloadAccountingStore(redis);
+        return {
+          ...delegate,
+          commitAdmission: async (taskId) => {
+            commitAttempts += 1;
+            if (commitAttempts === 1) throw new Error('ambiguous commit response');
+            await delegate.commitAdmission(taskId);
+          },
+        };
+      },
+      externalServices: createSuccessfulExternalServices({ now: vi.fn(() => now) }),
+      workerEnvironment: {
+        FAKE_DOWNLOAD_HANG: '1',
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+    const previewToken = await createPreviewToken(harness, clientIp);
+
+    const created = await createTask(harness, previewToken, clientIp);
+
+    expect(created.statusCode).toBe(201);
+    expect(commitAttempts).toBe(2);
+    expect(await getQuota(harness, clientIp)).toMatchObject({
+      dailyRemaining: 4,
+      minuteRemaining: 4,
     });
   });
 
@@ -224,6 +293,36 @@ describe('download usage quotas', () => {
     expect(await getQuota(cancelledHarness, activeIp)).toMatchObject({
       dailyRemaining: 4,
       globalBytesRemaining: 10 * 1024 ** 3,
+    });
+  });
+
+  it('releases the reservation when a stalled task reaches BullMQ final failure', async () => {
+    const now = Date.now();
+    const clientIp = '203.0.113.71';
+    const harness = await createHttpHarness({
+      externalServices: createSuccessfulExternalServices({ now: vi.fn(() => now) }),
+      workerEnvironment: {
+        FAKE_DOWNLOAD_HANG: '1',
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        WORKER_LOCK_DURATION_MS: '200',
+        WORKER_MAX_STALLED_COUNT: '0',
+        WORKER_STALLED_INTERVAL_MS: '100',
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+    const previewToken = await createPreviewToken(harness, clientIp);
+    const created = await createTask(harness, previewToken, clientIp);
+    await waitForTaskStatus(harness, created.json(), clientIp, 'downloading');
+
+    await harness.crashWorker();
+    await harness.restartWorker();
+
+    await waitForTaskStatus(harness, created.json(), clientIp, 'failed');
+    expect(await getQuota(harness, clientIp)).toMatchObject({
+      dailyRemaining: 4,
+      globalBytesRemaining: 10 * 1024 ** 3,
+      minuteRemaining: 4,
     });
   });
 

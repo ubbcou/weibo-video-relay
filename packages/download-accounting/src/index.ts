@@ -10,12 +10,16 @@ export const DOWNLOAD_GLOBAL_QUEUE_LIMIT = 50;
 export const DOWNLOAD_GLOBAL_DAILY_BYTES_LIMIT = 10 * 1024 * 1024 * 1024;
 export const DOWNLOAD_UNKNOWN_SIZE_RESERVATION = 500 * 1024 * 1024;
 export const DOWNLOAD_QUEUE_RETRY_SECONDS = 2;
+export const DOWNLOAD_ADMISSION_LEASE_MS = 30_000;
 
 const MINUTE_MS = 60_000;
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1_000;
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const COUNTER_TTL_SECONDS = 3 * 24 * 60 * 60;
 const TASK_TTL_SECONDS = 2 * 24 * 60 * 60;
+const DOWNLOAD_IP_QUEUED_LIMIT = 2;
+const DOWNLOAD_IP_OUTSTANDING_LIMIT = 3;
+const DOWNLOAD_GLOBAL_OUTSTANDING_LIMIT = DOWNLOAD_GLOBAL_QUEUE_LIMIT + 1;
 
 export interface ReusableArtifact {
   expiresAt: number;
@@ -41,8 +45,11 @@ export interface DownloadAccountingStore {
     clientIp: string;
     estimatedBytes: number | null;
     now: number;
+    pendingExpiresAt: number;
     taskId: string;
   }): Promise<AdmissionDecision>;
+  commitAdmission(taskId: string): Promise<void>;
+  getExpiredAdmissions(now: number, limit: number): Promise<string[]>;
   getQuota(clientIp: string, now: number): Promise<DownloadQuota>;
   markActive(taskId: string): Promise<void>;
   rollbackAdmission(taskId: string): Promise<void>;
@@ -61,8 +68,8 @@ local daily = tonumber(redis.call('GET', KEYS[2]) or '0')
 local globalBytes = tonumber(redis.call('GET', KEYS[3]) or '0')
 local ipQueued = redis.call('ZCARD', KEYS[5])
 local globalQueued = redis.call('ZCARD', KEYS[4])
-local globalOutstanding = redis.call('ZCARD', KEYS[9])
-local ipOutstanding = redis.call('ZCARD', KEYS[10])
+local globalOutstanding = redis.call('ZCARD', KEYS[8])
+local ipOutstanding = redis.call('ZCARD', KEYS[9])
 local artifactRaw = redis.call('GET', KEYS[7])
 local artifact = nil
 if artifactRaw then
@@ -95,18 +102,19 @@ if reservation > 0 then
 end
 redis.call('ZADD', KEYS[4], ARGV[7], ARGV[9])
 redis.call('ZADD', KEYS[5], ARGV[7], ARGV[9])
+redis.call('ZADD', KEYS[8], ARGV[7], ARGV[9])
 redis.call('ZADD', KEYS[9], ARGV[7], ARGV[9])
-redis.call('ZADD', KEYS[10], ARGV[7], ARGV[9])
+redis.call('ZADD', KEYS[10], ARGV[13], ARGV[9])
 redis.call('HSET', KEYS[6],
-  'state', 'queued',
+  'state', 'pending',
   'minuteKey', KEYS[1],
   'dailyKey', KEYS[2],
   'bytesKey', KEYS[3],
   'globalQueuedKey', KEYS[4],
   'ipQueuedKey', KEYS[5],
-  'ipActiveKey', KEYS[8],
-  'globalOutstandingKey', KEYS[9],
-  'ipOutstandingKey', KEYS[10],
+  'globalOutstandingKey', KEYS[8],
+  'ipOutstandingKey', KEYS[9],
+  'pendingAdmissionsKey', KEYS[10],
   'artifactKey', KEYS[7],
   'reservation', reservation,
   'cacheHit', artifact and 1 or 0)
@@ -125,7 +133,7 @@ return {
 `;
 
 const ROLLBACK_SCRIPT = `
-if redis.call('HGET', KEYS[1], 'state') ~= 'queued' then return 0 end
+if redis.call('HGET', KEYS[1], 'state') ~= 'pending' then return 0 end
 local minuteKey = redis.call('HGET', KEYS[1], 'minuteKey')
 local dailyKey = redis.call('HGET', KEYS[1], 'dailyKey')
 local bytesKey = redis.call('HGET', KEYS[1], 'bytesKey')
@@ -133,6 +141,7 @@ local globalQueuedKey = redis.call('HGET', KEYS[1], 'globalQueuedKey')
 local ipQueuedKey = redis.call('HGET', KEYS[1], 'ipQueuedKey')
 local globalOutstandingKey = redis.call('HGET', KEYS[1], 'globalOutstandingKey')
 local ipOutstandingKey = redis.call('HGET', KEYS[1], 'ipOutstandingKey')
+local pendingAdmissionsKey = redis.call('HGET', KEYS[1], 'pendingAdmissionsKey')
 local reservation = tonumber(redis.call('HGET', KEYS[1], 'reservation') or '0')
 local function decrement(key, amount)
   local current = tonumber(redis.call('GET', key) or '0')
@@ -145,18 +154,32 @@ redis.call('ZREM', globalQueuedKey, ARGV[1])
 redis.call('ZREM', ipQueuedKey, ARGV[1])
 redis.call('ZREM', globalOutstandingKey, ARGV[1])
 redis.call('ZREM', ipOutstandingKey, ARGV[1])
+redis.call('ZREM', pendingAdmissionsKey, ARGV[1])
 redis.call('DEL', KEYS[1])
 return 1
 `;
 
+const COMMIT_ADMISSION_SCRIPT = `
+if redis.call('HGET', KEYS[1], 'state') ~= 'pending' then return 0 end
+local pendingAdmissionsKey = redis.call('HGET', KEYS[1], 'pendingAdmissionsKey')
+redis.call('ZREM', pendingAdmissionsKey, ARGV[1])
+redis.call('HSET', KEYS[1], 'state', 'queued')
+return 1
+`;
+
+const EXPIRED_ADMISSIONS_SCRIPT = `
+return redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
+`;
+
 const MARK_ACTIVE_SCRIPT = `
-if redis.call('HGET', KEYS[1], 'state') ~= 'queued' then return 0 end
+local state = redis.call('HGET', KEYS[1], 'state')
+if state ~= 'pending' and state ~= 'queued' then return 0 end
 local globalQueuedKey = redis.call('HGET', KEYS[1], 'globalQueuedKey')
 local ipQueuedKey = redis.call('HGET', KEYS[1], 'ipQueuedKey')
-local ipActiveKey = redis.call('HGET', KEYS[1], 'ipActiveKey')
+local pendingAdmissionsKey = redis.call('HGET', KEYS[1], 'pendingAdmissionsKey')
 redis.call('ZREM', globalQueuedKey, ARGV[1])
 redis.call('ZREM', ipQueuedKey, ARGV[1])
-redis.call('SET', ipActiveKey, ARGV[1], 'EX', ARGV[2])
+redis.call('ZREM', pendingAdmissionsKey, ARGV[1])
 redis.call('HSET', KEYS[1], 'state', 'active')
 return 1
 `;
@@ -166,9 +189,9 @@ local state = redis.call('HGET', KEYS[1], 'state')
 if not state or state == 'settled' then return 0 end
 local globalQueuedKey = redis.call('HGET', KEYS[1], 'globalQueuedKey')
 local ipQueuedKey = redis.call('HGET', KEYS[1], 'ipQueuedKey')
-local ipActiveKey = redis.call('HGET', KEYS[1], 'ipActiveKey')
 local globalOutstandingKey = redis.call('HGET', KEYS[1], 'globalOutstandingKey')
 local ipOutstandingKey = redis.call('HGET', KEYS[1], 'ipOutstandingKey')
+local pendingAdmissionsKey = redis.call('HGET', KEYS[1], 'pendingAdmissionsKey')
 local bytesKey = redis.call('HGET', KEYS[1], 'bytesKey')
 local artifactKey = redis.call('HGET', KEYS[1], 'artifactKey')
 local reservation = tonumber(redis.call('HGET', KEYS[1], 'reservation') or '0')
@@ -177,7 +200,7 @@ redis.call('ZREM', globalQueuedKey, ARGV[1])
 redis.call('ZREM', ipQueuedKey, ARGV[1])
 redis.call('ZREM', globalOutstandingKey, ARGV[1])
 redis.call('ZREM', ipOutstandingKey, ARGV[1])
-if redis.call('GET', ipActiveKey) == ARGV[1] then redis.call('DEL', ipActiveKey) end
+redis.call('ZREM', pendingAdmissionsKey, ARGV[1])
 if cacheHit == 0 then
   local current = tonumber(redis.call('GET', bytesKey) or '0')
   local actual = ARGV[2] == 'completed' and tonumber(ARGV[3]) or 0
@@ -197,37 +220,34 @@ export function createRedisDownloadAccountingStore(
   const hashed = (value: string) => createHash('sha256').update(value).digest('hex');
   const taskKey = (taskId: string) => `${prefix}:task:${taskId}`;
   const artifactKey = (cacheKey: string) => `${prefix}:artifact:${hashed(cacheKey)}`;
+  const pendingAdmissionsKey = `${prefix}:admissions:pending`;
 
   return {
     async admit(input) {
       const window = quotaWindowAt(input.now);
       const clientKey = hashed(input.clientIp);
       const reservation = input.estimatedBytes ?? DOWNLOAD_UNKNOWN_SIZE_RESERVATION;
+      const command = createAdmissionCommand({
+        artifactKey: artifactKey(input.cacheKey),
+        bytesKey: `${prefix}:bytes:${window.day}`,
+        dailyKey: `${prefix}:quota:daily:${clientKey}:${window.day}`,
+        globalOutstandingKey: `${prefix}:outstanding:global`,
+        globalQueuedKey: `${prefix}:queued:global`,
+        ipOutstandingKey: `${prefix}:outstanding:ip:${clientKey}`,
+        ipQueuedKey: `${prefix}:queued:ip:${clientKey}`,
+        minuteKey: `${prefix}:quota:minute:${clientKey}:${window.minute}`,
+        now: input.now,
+        pendingAdmissionsKey,
+        pendingExpiresAt: input.pendingExpiresAt,
+        reservation,
+        taskId: input.taskId,
+        taskKey: taskKey(input.taskId),
+      });
       const raw = await redis.eval(
         ADMIT_SCRIPT,
-        10,
-        `${prefix}:quota:minute:${clientKey}:${window.minute}`,
-        `${prefix}:quota:daily:${clientKey}:${window.day}`,
-        `${prefix}:bytes:${window.day}`,
-        `${prefix}:queued:global`,
-        `${prefix}:queued:ip:${clientKey}`,
-        taskKey(input.taskId),
-        artifactKey(input.cacheKey),
-        `${prefix}:active:ip:${clientKey}`,
-        `${prefix}:outstanding:global`,
-        `${prefix}:outstanding:ip:${clientKey}`,
-        DOWNLOAD_MINUTE_LIMIT,
-        DOWNLOAD_DAILY_LIMIT,
-        2,
-        DOWNLOAD_GLOBAL_QUEUE_LIMIT,
-        DOWNLOAD_GLOBAL_DAILY_BYTES_LIMIT,
-        reservation,
-        input.now,
-        COUNTER_TTL_SECONDS,
-        input.taskId,
-        TASK_TTL_SECONDS,
-        3,
-        DOWNLOAD_GLOBAL_QUEUE_LIMIT + 1,
+        command.keys.length,
+        ...command.keys,
+        ...command.arguments,
       );
       const result = decodeAdmissionResult(raw);
       const quota = createQuota(
@@ -249,6 +269,13 @@ export function createRedisDownloadAccountingStore(
         quota,
         retryAfterSeconds: retryAfter(limit, window, input.now),
       };
+    },
+    async commitAdmission(taskId) {
+      await redis.eval(COMMIT_ADMISSION_SCRIPT, 1, taskKey(taskId), taskId);
+    },
+    async getExpiredAdmissions(now, limit) {
+      const raw = await redis.eval(EXPIRED_ADMISSIONS_SCRIPT, 1, pendingAdmissionsKey, now, limit);
+      return rawValues(raw).filter((value): value is string => typeof value === 'string');
     },
     async getQuota(clientIp, now) {
       const window = quotaWindowAt(now);
@@ -273,7 +300,7 @@ export function createRedisDownloadAccountingStore(
       );
     },
     async markActive(taskId) {
-      await redis.eval(MARK_ACTIVE_SCRIPT, 1, taskKey(taskId), taskId, 30 * 60);
+      await redis.eval(MARK_ACTIVE_SCRIPT, 1, taskKey(taskId), taskId);
     },
     async rollbackAdmission(taskId) {
       await redis.eval(ROLLBACK_SCRIPT, 1, taskKey(taskId), taskId);
@@ -306,6 +333,53 @@ export function createRedisDownloadAccountingStore(
       ttlMs,
     );
   }
+}
+
+function createAdmissionCommand(input: {
+  artifactKey: string;
+  bytesKey: string;
+  dailyKey: string;
+  globalOutstandingKey: string;
+  globalQueuedKey: string;
+  ipOutstandingKey: string;
+  ipQueuedKey: string;
+  minuteKey: string;
+  now: number;
+  pendingAdmissionsKey: string;
+  pendingExpiresAt: number;
+  reservation: number;
+  taskId: string;
+  taskKey: string;
+}): { arguments: Array<number | string>; keys: string[] } {
+  return {
+    keys: [
+      input.minuteKey,
+      input.dailyKey,
+      input.bytesKey,
+      input.globalQueuedKey,
+      input.ipQueuedKey,
+      input.taskKey,
+      input.artifactKey,
+      input.globalOutstandingKey,
+      input.ipOutstandingKey,
+      input.pendingAdmissionsKey,
+    ],
+    arguments: [
+      DOWNLOAD_MINUTE_LIMIT,
+      DOWNLOAD_DAILY_LIMIT,
+      DOWNLOAD_IP_QUEUED_LIMIT,
+      DOWNLOAD_GLOBAL_QUEUE_LIMIT,
+      DOWNLOAD_GLOBAL_DAILY_BYTES_LIMIT,
+      input.reservation,
+      input.now,
+      COUNTER_TTL_SECONDS,
+      input.taskId,
+      TASK_TTL_SECONDS,
+      DOWNLOAD_IP_OUTSTANDING_LIMIT,
+      DOWNLOAD_GLOBAL_OUTSTANDING_LIMIT,
+      input.pendingExpiresAt,
+    ],
+  };
 }
 
 function rawValues(raw: unknown): unknown[] {

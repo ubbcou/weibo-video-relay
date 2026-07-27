@@ -24,8 +24,11 @@ export interface DownloadWorkerOptions {
   accounting?: DownloadAccountingStore;
   downloadsDirectory: string;
   ffmpegPath: string;
+  lockDurationMs?: number;
+  maxStalledCount?: number;
   queueName: string;
   redis: Redis;
+  stalledIntervalMs?: number;
   ytDlpPath: string;
 }
 
@@ -35,20 +38,43 @@ export async function createDownloadWorker(options: DownloadWorkerOptions): Prom
   const queue = new Queue<DownloadJobData, DownloadJobResult, 'download'>(options.queueName, {
     connection: options.redis,
   });
+  const accounting = options.accounting ?? createRedisDownloadAccountingStore(options.redis);
   await queue.setGlobalConcurrency(1);
   const worker = new Worker<DownloadJobData, DownloadJobResult, 'download'>(
     options.queueName,
-    (job) => processDownload(job, options),
-    { concurrency: 1, connection: options.redis },
+    (job) => processDownload(job, { ...options, accounting }),
+    {
+      concurrency: 1,
+      connection: options.redis,
+      ...(options.lockDurationMs === undefined ? {} : { lockDuration: options.lockDurationMs }),
+      ...(options.maxStalledCount === undefined
+        ? {}
+        : { maxStalledCount: options.maxStalledCount }),
+      ...(options.stalledIntervalMs === undefined
+        ? {}
+        : { stalledInterval: options.stalledIntervalMs }),
+    },
   );
   worker.on('error', (error) => {
     console.error('download worker error', safeErrorMessage(error));
   });
   worker.on('failed', (job, error) => {
-    if (!job || error.message !== 'TASK_CANCELLED') return;
-    void options.redis
-      .set(`${DOWNLOAD_CANCEL_ACK_KEY_PREFIX}${job.data.taskId}`, '1', 'EX', 60)
-      .catch(() => undefined);
+    if (!job) return;
+    void (async () => {
+      if (error.message === 'TASK_CANCELLED') {
+        await options.redis.set(
+          `${DOWNLOAD_CANCEL_ACK_KEY_PREFIX}${job.data.taskId}`,
+          '1',
+          'EX',
+          60,
+        );
+      }
+      if ((await job.getState()) === 'failed') {
+        await accounting.settleFailed(job.data.taskId);
+      }
+    })().catch((settlementError: unknown) => {
+      console.error('download accounting settlement failed', safeErrorMessage(settlementError));
+    });
   });
   await worker.waitUntilReady();
 

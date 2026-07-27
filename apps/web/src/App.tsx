@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 
 import type {
   ApiErrorResponse,
@@ -19,6 +19,7 @@ const MAX_LOCAL_TASKS = 5;
 const VISIBLE_POLL_MS = 2_000;
 const HIDDEN_POLL_MS = 10_000;
 const MAX_POLL_MS = 60_000;
+const QUOTA_POLL_MS = 10_000;
 
 type PreviewState =
   | { status: 'idle' }
@@ -49,20 +50,34 @@ export function App() {
   const [storedTasks, setStoredTasks] = useState<StoredTask[]>(readStoredTasks);
   const [storageDay, setStorageDay] = useState(() => shanghaiDay(Date.now()));
 
+  const refreshDownloadQuota = useCallback(async () => {
+    try {
+      const response = await fetch('/api/tasks/quota');
+      if (!response.ok) return;
+      setDownloadQuota((await response.json()) as DownloadQuota);
+    } catch {
+      // Keep the last known quota while the service is temporarily unavailable.
+    }
+  }, []);
+
   useEffect(() => {
     window.localStorage.setItem(TASK_STORAGE_KEY, JSON.stringify(storedTasks));
   }, [storedTasks]);
 
   useEffect(() => {
-    const abortController = new AbortController();
-    void fetch('/api/tasks/quota', { signal: abortController.signal })
-      .then(async (response) => {
-        if (!response.ok) return;
-        setDownloadQuota((await response.json()) as DownloadQuota);
-      })
-      .catch(() => undefined);
-    return () => abortController.abort();
-  }, []);
+    void refreshDownloadQuota();
+    const timer = window.setInterval(() => void refreshDownloadQuota(), QUOTA_POLL_MS);
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') void refreshDownloadQuota();
+    };
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    window.addEventListener('focus', refreshDownloadQuota);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+      window.removeEventListener('focus', refreshDownloadQuota);
+    };
+  }, [refreshDownloadQuota]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -74,9 +89,10 @@ export function App() {
           : current,
       );
       setStorageDay(currentDay);
+      void refreshDownloadQuota();
     }, millisecondsUntilNextShanghaiDay(Date.now()));
     return () => window.clearTimeout(timer);
-  }, [storageDay]);
+  }, [refreshDownloadQuota, storageDay]);
 
   function forgetTask(taskId: string) {
     setStoredTasks((current) => current.filter((task) => task.taskId !== taskId));
@@ -236,6 +252,7 @@ export function App() {
               <PreviewTicket
                 onCreateTask={() => void handleCreateTask(state.preview)}
                 onForgetTask={forgetTask}
+                onQuotaChange={refreshDownloadQuota}
                 preview={state.preview}
                 quota={downloadQuota}
                 taskState={taskState}
@@ -258,7 +275,11 @@ export function App() {
                 <article className="history-card" key={record.taskId}>
                   <p>WEIBO / {record.videoId}</p>
                   <h3>{record.title}</h3>
-                  <TrackedTask onForget={() => forgetTask(record.taskId)} record={record} />
+                  <TrackedTask
+                    onForget={() => forgetTask(record.taskId)}
+                    onQuotaChange={refreshDownloadQuota}
+                    record={record}
+                  />
                 </article>
               ))}
             </div>
@@ -352,12 +373,14 @@ function LoadingTicket() {
 function PreviewTicket({
   onCreateTask,
   onForgetTask,
+  onQuotaChange,
   preview,
   quota,
   taskState,
 }: {
   onCreateTask: () => void;
   onForgetTask: (taskId: string) => void;
+  onQuotaChange: () => Promise<void>;
   preview: PreviewSuccessResponse;
   quota: DownloadQuota | undefined;
   taskState: TaskState;
@@ -393,7 +416,7 @@ function PreviewTicket({
         <TaskAction
           onCreateTask={onCreateTask}
           onForgetTask={onForgetTask}
-          preview={preview}
+          onQuotaChange={onQuotaChange}
           quota={quota}
           taskState={taskState}
         />
@@ -405,18 +428,18 @@ function PreviewTicket({
 function TaskAction({
   onCreateTask,
   onForgetTask,
-  preview,
+  onQuotaChange,
   quota,
   taskState,
 }: {
   onCreateTask: () => void;
   onForgetTask: (taskId: string) => void;
-  preview: PreviewSuccessResponse;
+  onQuotaChange: () => Promise<void>;
   quota: DownloadQuota | undefined;
   taskState: TaskState;
 }) {
   if (taskState.status === 'idle' || taskState.status === 'creating') {
-    const unavailableReason = taskCreationUnavailableReason(preview, quota);
+    const unavailableReason = taskCreationUnavailableReason(quota);
     return (
       <Button
         block
@@ -436,19 +459,18 @@ function TaskAction({
   }
 
   return (
-    <TrackedTask onForget={() => onForgetTask(taskState.record.taskId)} record={taskState.record} />
+    <TrackedTask
+      onForget={() => onForgetTask(taskState.record.taskId)}
+      onQuotaChange={onQuotaChange}
+      record={taskState.record}
+    />
   );
 }
 
-function taskCreationUnavailableReason(
-  preview: PreviewSuccessResponse,
-  quota: DownloadQuota | undefined,
-): string | undefined {
+function taskCreationUnavailableReason(quota: DownloadQuota | undefined): string | undefined {
   if (!quota) return undefined;
   if (quota.dailyRemaining === 0) return '今日个人下载额度已用完';
   if (quota.globalQueueRemaining === 0) return '全局下载队列已满';
-  const requiredBytes = preview.estimatedBytes ?? 500 * 1024 * 1024;
-  if (quota.globalBytesRemaining < requiredBytes) return '今日全局生成额度不足';
   return undefined;
 }
 
@@ -464,7 +486,15 @@ function formatDownloadErrorMessage(result: DownloadApiErrorResponse): string {
   return `${result.error.message}约 ${retryAfterSeconds} 秒后可重试。`;
 }
 
-function TrackedTask({ onForget, record }: { onForget: () => void; record: StoredTask }) {
+function TrackedTask({
+  onForget,
+  onQuotaChange,
+  record,
+}: {
+  onForget: () => void;
+  onQuotaChange: () => Promise<void>;
+  record: StoredTask;
+}) {
   const [task, setTask] = useState<DownloadTaskResponse>();
   const [consecutiveFailures, setConsecutiveFailures] = useState(0);
   const [isVisible, setIsVisible] = useState(() => document.visibilityState === 'visible');
@@ -522,6 +552,10 @@ function TrackedTask({ onForget, record }: { onForget: () => void; record: Store
     const timer = window.setTimeout(onForget, Math.min(remainingMs, 2_147_483_647));
     return () => window.clearTimeout(timer);
   }, [onForget, task]);
+
+  useEffect(() => {
+    if (task && isTerminalTask(task)) void onQuotaChange();
+  }, [onQuotaChange, task]);
 
   async function cancelTask() {
     if (!task?.canCancel || isCancelling) return;

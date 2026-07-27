@@ -16,6 +16,7 @@ import {
   type DownloadTaskResponse,
 } from '@ifnet/contracts';
 import {
+  DOWNLOAD_ADMISSION_LEASE_MS,
   createRedisDownloadAccountingStore,
   type AdmissionDecision,
   type DownloadAccountingStore,
@@ -71,6 +72,25 @@ export function createBullDownloadTaskService(
   const queue = new Queue<DownloadJobData, DownloadJobResult, 'download'>(queueName, {
     connection: redis,
   });
+  let reconciliationTimer: ReturnType<typeof setInterval> | undefined;
+  let reconciliation: Promise<void> | undefined;
+
+  const reconcileExpiredAdmissions = (): Promise<void> => {
+    if (reconciliation) return reconciliation;
+    reconciliation = (async () => {
+      const taskIds = await accounting.getExpiredAdmissions(Date.now(), 100);
+      await Promise.all(
+        taskIds.map(async (taskId) => {
+          const job = await queue.getJob(taskId);
+          if (job) await accounting.commitAdmission(taskId);
+          else await accounting.rollbackAdmission(taskId);
+        }),
+      );
+    })().finally(() => {
+      reconciliation = undefined;
+    });
+    return reconciliation;
+  };
 
   return {
     authorizeDownload: async (input) => {
@@ -86,7 +106,10 @@ export function createBullDownloadTaskService(
         internalPath: `/protected-downloads/${job.returnvalue.storageTaskId ?? job.data.taskId}/video.mp4`,
       };
     },
-    close: async () => queue.close(),
+    close: async () => {
+      if (reconciliationTimer) clearInterval(reconciliationTimer);
+      await queue.close();
+    },
     cancelTask: async (input) => {
       const job = await getAuthorizedJob(queue, input);
       if (!job) {
@@ -130,6 +153,7 @@ export function createBullDownloadTaskService(
       return createCancelledSnapshot(job);
     },
     createTask: async ({ clientIp, now, preview }) => {
+      await reconcileExpiredAdmissions();
       const taskId = randomUUID();
       const taskToken = randomBytes(32).toString('base64url');
       const { expiresAt: _previewExpiresAt, ...trustedPreview } = preview;
@@ -138,6 +162,7 @@ export function createBullDownloadTaskService(
         clientIp,
         estimatedBytes: preview.estimatedBytes,
         now,
+        pendingExpiresAt: Date.now() + DOWNLOAD_ADMISSION_LEASE_MS,
         taskId,
       });
       if (!admission.allowed) throw new DownloadAdmissionError(admission);
@@ -160,13 +185,26 @@ export function createBullDownloadTaskService(
             removeOnFail: false,
           },
         );
+        await accounting.commitAdmission(taskId);
       } catch (error) {
-        await accounting.rollbackAdmission(taskId);
-        throw error;
+        let queuedJob: Job<DownloadJobData, DownloadJobResult, 'download'> | undefined;
+        try {
+          queuedJob = await queue.getJob(taskId);
+        } catch {
+          throw error;
+        }
+        if (!queuedJob) {
+          await accounting.rollbackAdmission(taskId);
+          throw error;
+        }
+        await accounting.commitAdmission(taskId);
       }
       return { quota: admission.quota, status: 'queued', taskId, taskToken };
     },
-    getQuota: (input) => accounting.getQuota(input.clientIp, input.now),
+    getQuota: async (input) => {
+      await reconcileExpiredAdmissions();
+      return accounting.getQuota(input.clientIp, input.now);
+    },
     getTask: async (input) => {
       const job = await getAuthorizedJob(queue, input);
       if (!job) {
@@ -246,6 +284,11 @@ export function createBullDownloadTaskService(
     start: async () => {
       await queue.setGlobalConcurrency(1);
       await queue.waitUntilReady();
+      await reconcileExpiredAdmissions();
+      reconciliationTimer = setInterval(() => {
+        void reconcileExpiredAdmissions().catch(() => undefined);
+      }, DOWNLOAD_ADMISSION_LEASE_MS);
+      reconciliationTimer.unref();
     },
   };
 }
