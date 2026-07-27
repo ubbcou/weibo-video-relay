@@ -246,7 +246,7 @@ export function createBullDownloadTaskService(
       if (state === 'failed') {
         const failure = downloadFailure(job.failedReason);
         return {
-          attempt,
+          attempt: getFinishedAttempt(job.attemptsMade, maxAttempts),
           canCancel: false,
           error: failure,
           maxAttempts,
@@ -391,7 +391,7 @@ function createCancelledSnapshot(job: {
 }): DownloadTaskSnapshot {
   const maxAttempts = job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS;
   return {
-    attempt: getAttempt(job.attemptsMade, maxAttempts),
+    attempt: getFinishedAttempt(job.attemptsMade, maxAttempts),
     canCancel: false,
     error: { code: 'TASK_CANCELLED', message: '任务已取消。' },
     maxAttempts,
@@ -402,6 +402,10 @@ function createCancelledSnapshot(job: {
 
 function getAttempt(attemptsMade: number, maxAttempts: number): number {
   return Math.min(maxAttempts, Math.max(1, attemptsMade + 1));
+}
+
+function getFinishedAttempt(attemptsMade: number, maxAttempts: number): number {
+  return Math.min(maxAttempts, Math.max(1, attemptsMade));
 }
 
 export function hashTaskToken(token: string): string {

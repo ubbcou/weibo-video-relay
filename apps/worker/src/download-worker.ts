@@ -102,9 +102,9 @@ async function processDownload(
   const taskDirectory = resolve(options.downloadsDirectory, job.data.taskId);
   const sourcePath = resolve(taskDirectory, 'source.mp4');
   const outputPath = resolve(taskDirectory, 'video.mp4');
-  const deadlineAt = Date.now() + (options.taskTimeoutMs ?? DEFAULT_TASK_TIMEOUT_MS);
 
   try {
+    const deadlineAt = await getRuntimeDeadline(job, options.taskTimeoutMs);
     await accounting.markActive(job.data.taskId);
     if (
       job.data.preview.estimatedBytes !== null &&
@@ -151,6 +151,7 @@ async function processDownload(
       ],
       {
         deadlineAt,
+        failureKind: 'upstream',
         measureResourceBytes: () => measureDirectoryBytes(taskDirectory),
         maxResourceBytes: DOWNLOAD_MAX_FILE_BYTES,
         onProgress: (downloadedBytes, totalBytes) =>
@@ -186,6 +187,7 @@ async function processDownload(
       ],
       {
         deadlineAt,
+        failureKind: 'server',
         measureResourceBytes: () => measureFileBytes(outputPath),
         maxResourceBytes: DOWNLOAD_MAX_FILE_BYTES,
         redis: options.redis,
@@ -231,9 +233,13 @@ async function processDownload(
     }
     if (error instanceof StaleReusableArtifactError) {
       await settleFailed(accounting, job.data.taskId);
-      throw new UnrecoverableError('DOWNLOAD_UPSTREAM_FAILURE');
+      throw new UnrecoverableError('DOWNLOAD_SERVER_ERROR');
     }
-    if (!(error instanceof MediaProcessExitError)) {
+    if (error instanceof ServerProcessExitError) {
+      await settleFailed(accounting, job.data.taskId);
+      throw new UnrecoverableError('DOWNLOAD_SERVER_ERROR');
+    }
+    if (!(error instanceof UpstreamProcessExitError)) {
       logMaintenanceError('download processing failed', error);
       await settleFailed(accounting, job.data.taskId);
       throw new UnrecoverableError('DOWNLOAD_SERVER_ERROR');
@@ -244,6 +250,16 @@ async function processDownload(
     }
     throw new Error('DOWNLOAD_UPSTREAM_FAILURE');
   }
+}
+
+async function getRuntimeDeadline(
+  job: Job<DownloadJobData, DownloadJobResult, 'download'>,
+  taskTimeoutMs = DEFAULT_TASK_TIMEOUT_MS,
+): Promise<number> {
+  if (job.data.runtimeDeadlineAt !== undefined) return job.data.runtimeDeadlineAt;
+  const runtimeDeadlineAt = Date.now() + taskTimeoutMs;
+  await job.updateData({ ...job.data, runtimeDeadlineAt });
+  return runtimeDeadlineAt;
 }
 
 async function settleFailed(accounting: DownloadAccountingStore, taskId: string): Promise<void> {
@@ -266,6 +282,7 @@ async function updateProgress(
 
 interface ProcessOptions {
   deadlineAt: number;
+  failureKind: 'server' | 'upstream';
   maxResourceBytes: number;
   measureResourceBytes: () => Promise<number>;
   onProgress?: (downloadedBytes: number, totalBytes: number | null) => Promise<void>;
@@ -274,7 +291,8 @@ interface ProcessOptions {
 }
 
 class ProcessStartError extends Error {}
-class MediaProcessExitError extends Error {}
+class ServerProcessExitError extends Error {}
+class UpstreamProcessExitError extends Error {}
 class DownloadFileTooLargeError extends Error {}
 class DownloadTimeoutError extends Error {}
 class ProcessTerminationError extends Error {}
@@ -364,7 +382,9 @@ function runProcess(
             throw stopReason;
           }
           if (exitCode !== 0) {
-            throw new MediaProcessExitError();
+            throw options.failureKind === 'upstream'
+              ? new UpstreamProcessExitError()
+              : new ServerProcessExitError();
           }
         })
         .then(

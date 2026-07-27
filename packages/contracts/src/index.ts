@@ -77,6 +77,13 @@ export interface DownloadQuota {
   resetsAt: string;
 }
 
+export type DownloadTaskFailureCode =
+  | 'DOWNLOAD_FILE_TOO_LARGE'
+  | 'DOWNLOAD_PROCESS_UNAVAILABLE'
+  | 'DOWNLOAD_SERVER_ERROR'
+  | 'DOWNLOAD_TIMEOUT'
+  | 'DOWNLOAD_UPSTREAM_FAILURE';
+
 export type DownloadErrorCode =
   | 'INVALID_PREVIEW_TOKEN'
   | 'PREVIEW_TOKEN_EXPIRED'
@@ -89,11 +96,7 @@ export type DownloadErrorCode =
   | 'TASK_IP_QUEUE_LIMIT'
   | 'DOWNLOAD_QUEUE_FULL'
   | 'DOWNLOAD_GLOBAL_BYTES_LIMIT'
-  | 'DOWNLOAD_FILE_TOO_LARGE'
-  | 'DOWNLOAD_PROCESS_UNAVAILABLE'
-  | 'DOWNLOAD_SERVER_ERROR'
-  | 'DOWNLOAD_TIMEOUT'
-  | 'DOWNLOAD_UPSTREAM_FAILURE'
+  | DownloadTaskFailureCode
   | 'TASK_CANCELLED';
 
 export interface DownloadApiErrorResponse {
@@ -137,12 +140,7 @@ export type DownloadTaskResponse =
       attempt: number;
       canCancel: false;
       error: {
-        code:
-          | 'DOWNLOAD_FILE_TOO_LARGE'
-          | 'DOWNLOAD_PROCESS_UNAVAILABLE'
-          | 'DOWNLOAD_SERVER_ERROR'
-          | 'DOWNLOAD_TIMEOUT'
-          | 'DOWNLOAD_UPSTREAM_FAILURE';
+        code: DownloadTaskFailureCode;
         message: string;
       };
       maxAttempts: number;
@@ -176,6 +174,7 @@ export interface DownloadJobData {
     title: string;
     videoId: string;
   };
+  runtimeDeadlineAt?: number;
   taskId: string;
   tokenHash: string;
   reusedArtifact?: {

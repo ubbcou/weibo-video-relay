@@ -82,6 +82,9 @@ let shouldFail = process.env.FAKE_DOWNLOAD_FAIL === '1';
 if (process.env.FAKE_DOWNLOAD_FAIL_ATTEMPTS && process.env.FAKE_PROCESS_LOG) {
   shouldFail ||= startedAttempts <= Number(process.env.FAKE_DOWNLOAD_FAIL_ATTEMPTS);
 }
+if (shouldFail && process.env.FAKE_DOWNLOAD_FAIL_DELAY_MS) {
+  await delay(Number(process.env.FAKE_DOWNLOAD_FAIL_DELAY_MS));
+}
 if (process.env.FAKE_CLEANUP_FAILURE === '1') {
   await chmod(dirname(outputPath), 0o500);
   shouldFail = true;

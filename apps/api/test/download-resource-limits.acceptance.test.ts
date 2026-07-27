@@ -135,6 +135,59 @@ describe('download resource limits', () => {
     await expect(access(join(harness.downloadsDirectory, task.taskId))).rejects.toThrow();
   });
 
+  it('shares one timeout budget across automatic retry attempts', async () => {
+    const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
+    const processLog = temporaryPath('retry-timeout-process', '.log');
+    const harness = await createHttpHarness({
+      externalServices: createUnknownSizeExternalServices(),
+      workerEnvironment: {
+        FAKE_DOWNLOAD_FAIL_ATTEMPTS: '1',
+        FAKE_DOWNLOAD_FAIL_DELAY_MS: '1050',
+        FAKE_PROCESS_LOG: processLog,
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        WORKER_TASK_TIMEOUT_MS: '1200',
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+
+    const task = await createTaskFromPreview(harness, '203.0.113.74');
+    const failed = await waitForStatus(harness, task, '203.0.113.74', 'failed');
+
+    expect(failed.json()).toMatchObject({
+      attempt: 2,
+      error: { code: 'DOWNLOAD_TIMEOUT', message: '下载任务运行超时，已终止。' },
+    });
+    expect((await readFile(processLog, 'utf8')).match(/download:start/g)).toHaveLength(1);
+  });
+
+  it('classifies local merge failures as server processing errors', async () => {
+    const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
+    const harness = await createHttpHarness({
+      externalServices: createUnknownSizeExternalServices(),
+      workerEnvironment: {
+        FAKE_MERGE_FAIL: '1',
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+
+    const task = await createTaskFromPreview(harness, '203.0.113.75');
+    const failed = await waitForStatus(harness, task, '203.0.113.75', 'failed');
+
+    expect(failed.json()).toMatchObject({
+      attempt: 1,
+      error: {
+        code: 'DOWNLOAD_SERVER_ERROR',
+        message: '服务器处理文件失败，请稍后重新创建任务。',
+      },
+    });
+    expect(failed.body).not.toContain(harness.downloadsDirectory);
+    expect(failed.body).not.toContain('merge-secret');
+    await expect(access(join(harness.downloadsDirectory, task.taskId))).rejects.toThrow();
+  });
+
   it('reports cleanup failures as server errors and writes only sanitized maintenance logs', async () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
     const harness = await createHttpHarness({
