@@ -88,7 +88,7 @@ export function createBullDownloadTaskService(
         return 'not-cancellable';
       }
 
-      const cancellation = createCancellationRecord(job.data, job.attemptsMade, input.now);
+      const cancellation = createCancellationRecord(job.data, job.attemptsMade);
       await redis.set(
         cancellationKey(input.taskId),
         JSON.stringify(cancellation),
@@ -96,7 +96,19 @@ export function createBullDownloadTaskService(
         24 * 60 * 60,
       );
       if (state !== 'active') {
-        await job.remove().catch(() => undefined);
+        try {
+          await job.remove();
+          await acknowledgeCancellation(redis, input.taskId);
+        } catch {
+          const currentState = await job.getState();
+          if (currentState !== 'active') {
+            await redis.del(cancellationKey(input.taskId));
+            return 'not-cancellable';
+          }
+          if (!(await waitForCancellationAck(redis, input.taskId))) {
+            return 'cancellation-pending';
+          }
+        }
       } else if (!(await waitForCancellationAck(redis, input.taskId))) {
         return 'cancellation-pending';
       }
@@ -133,17 +145,21 @@ export function createBullDownloadTaskService(
           ? createCancelledSnapshot({
               attemptsMade: cancellation.attemptsMade,
               data: cancellation,
-              id: cancellation.taskId,
               opts: { attempts: DOWNLOAD_MAX_ATTEMPTS },
             })
           : null;
       }
 
-      if (await getAuthorizedCancellation(redis, input)) {
+      const cancellation = await getAuthorizedCancellation(redis, input);
+      const state = await job.getState();
+      if (
+        cancellation &&
+        ((await hasCancellationAck(redis, input.taskId)) ||
+          (state === 'failed' && job.failedReason === 'TASK_CANCELLED'))
+      ) {
         return createCancelledSnapshot(job);
       }
 
-      const state = await job.getState();
       const maxAttempts = job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS;
       const attempt = getAttempt(job.attemptsMade, maxAttempts);
       if (state === 'completed' && job.returnvalue) {
@@ -179,7 +195,7 @@ export function createBullDownloadTaskService(
         const progress = job.progress as Partial<DownloadJobProgress>;
         return {
           attempt,
-          canCancel: progress.status !== 'merging',
+          canCancel: !cancellation && progress.status !== 'merging',
           downloadedBytes: Number(progress.downloadedBytes ?? 0),
           maxAttempts,
           progressPercent: Number(progress.progressPercent ?? 0),
@@ -205,12 +221,19 @@ export function createBullDownloadTaskService(
 }
 
 async function waitForCancellationAck(redis: Redis, taskId: string): Promise<boolean> {
-  const key = `${DOWNLOAD_CANCEL_ACK_KEY_PREFIX}${taskId}`;
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    if ((await redis.exists(key)) === 1) return true;
+    if (await hasCancellationAck(redis, taskId)) return true;
     await delay(25);
   }
   return false;
+}
+
+async function hasCancellationAck(redis: Redis, taskId: string): Promise<boolean> {
+  return (await redis.exists(`${DOWNLOAD_CANCEL_ACK_KEY_PREFIX}${taskId}`)) === 1;
+}
+
+async function acknowledgeCancellation(redis: Redis, taskId: string): Promise<void> {
+  await redis.set(`${DOWNLOAD_CANCEL_ACK_KEY_PREFIX}${taskId}`, '1', 'EX', 60);
 }
 
 async function getQueuePosition(
@@ -230,19 +253,14 @@ async function getQueuePosition(
 
 interface CancellationRecord extends DownloadJobData {
   attemptsMade: number;
-  cancelledAt: number;
 }
 
 function cancellationKey(taskId: string): string {
   return `${DOWNLOAD_CANCEL_KEY_PREFIX}${taskId}`;
 }
 
-function createCancellationRecord(
-  data: DownloadJobData,
-  attemptsMade: number,
-  cancelledAt: number,
-): CancellationRecord {
-  return { ...data, attemptsMade, cancelledAt };
+function createCancellationRecord(data: DownloadJobData, attemptsMade: number): CancellationRecord {
+  return { ...data, attemptsMade };
 }
 
 async function getAuthorizedCancellation(
@@ -269,7 +287,6 @@ async function getAuthorizedCancellation(
 function createCancelledSnapshot(job: {
   attemptsMade: number;
   data: DownloadJobData;
-  id?: string;
   opts: { attempts?: number };
 }): DownloadTaskSnapshot {
   const maxAttempts = job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS;

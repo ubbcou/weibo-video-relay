@@ -164,7 +164,7 @@ function runProcess(
   return new Promise((resolveProcess, rejectProcess) => {
     let cancelled = false;
     let checkingCancellation = false;
-    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+    let termination: Promise<void> | undefined;
     let progressUpdates = Promise.resolve();
     let stdoutBuffer = '';
     const child = spawn(command, args, {
@@ -194,7 +194,8 @@ function runProcess(
         .then((taskCancelled) => {
           if (!taskCancelled || cancelled) return;
           cancelled = true;
-          forceKillTimer = terminateProcessGroup(child);
+          termination = terminateProcessGroup(child);
+          void termination.catch(() => undefined);
         })
         .catch(() => undefined)
         .finally(() => {
@@ -208,17 +209,24 @@ function runProcess(
     });
     child.once('close', (exitCode) => {
       clearInterval(cancellationTimer);
-      clearTimeout(forceKillTimer);
       void progressUpdates
         .catch(() => undefined)
-        .then(() => {
+        .then(async () => {
           if (cancelled) {
-            rejectProcess(new TaskCancelledError());
-            return;
+            await termination;
+            throw new TaskCancelledError();
           }
-          if (exitCode === 0) resolveProcess();
-          else rejectProcess(new Error('Media process exited unsuccessfully'));
-        });
+          if (exitCode !== 0) {
+            throw new Error('Media process exited unsuccessfully');
+          }
+        })
+        .then(
+          () => resolveProcess(),
+          (error: unknown) => {
+            rejectProcess(error);
+            return;
+          },
+        );
     });
   });
 }
@@ -231,25 +239,56 @@ async function isCancelled(redis: Redis, taskId: string): Promise<boolean> {
   return (await redis.exists(`${DOWNLOAD_CANCEL_KEY_PREFIX}${taskId}`)) === 1;
 }
 
-function terminateProcessGroup(child: ChildProcess): ReturnType<typeof setTimeout> | undefined {
-  if (!child.pid) return undefined;
-  try {
-    if (process.platform === 'win32') child.kill('SIGTERM');
-    else process.kill(-child.pid, 'SIGTERM');
-  } catch {
+async function terminateProcessGroup(child: ChildProcess): Promise<void> {
+  if (!child.pid) return;
+  if (process.platform === 'win32') {
     child.kill('SIGTERM');
+    return;
   }
 
-  const forceKillTimer = setTimeout(() => {
-    try {
-      if (process.platform === 'win32') child.kill('SIGKILL');
-      else process.kill(-child.pid!, 'SIGKILL');
-    } catch {
-      child.kill('SIGKILL');
-    }
-  }, 1_000);
-  forceKillTimer.unref();
-  return forceKillTimer;
+  signalProcessGroup(child, 'SIGTERM');
+  if (await waitForProcessGroupExit(child.pid, 1_000)) return;
+
+  signalProcessGroup(child, 'SIGKILL');
+  if (!(await waitForProcessGroupExit(child.pid, 1_000))) {
+    throw new Error('Media process group did not terminate');
+  }
+}
+
+function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-child.pid!, signal);
+  } catch {
+    child.kill(signal);
+  }
+}
+
+async function waitForProcessGroupExit(
+  processGroupId: number,
+  timeoutMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!processGroupExists(processGroupId)) return true;
+    await new Promise((resolveDelay) => {
+      const timer = setTimeout(resolveDelay, 25);
+      timer.unref();
+    });
+  }
+  return !processGroupExists(processGroupId);
+}
+
+function processGroupExists(processGroupId: number): boolean {
+  try {
+    process.kill(-processGroupId, 0);
+    return true;
+  } catch (error) {
+    return !(
+      error instanceof Error &&
+      'code' in error &&
+      (error as NodeJS.ErrnoException).code === 'ESRCH'
+    );
+  }
 }
 
 function parseProgress(

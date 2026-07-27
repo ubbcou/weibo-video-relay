@@ -21,14 +21,20 @@ await mkdir(dirname(outputPath), { recursive: true });
 await writeFile(outputPath, Buffer.from('partial'));
 
 if (process.env.FAKE_DESCENDANT_MARKER) {
-  spawn(
-    process.execPath,
-    [
-      '-e',
-      `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(process.env.FAKE_DESCENDANT_MARKER)}, 'alive'), 700)`,
-    ],
-    { stdio: 'ignore' },
+  const descendantScript = [];
+  if (process.env.FAKE_DESCENDANT_IGNORE_SIGTERM === '1') {
+    descendantScript.push("process.on('SIGTERM', () => {})");
+    descendantScript.push('setInterval(() => {}, 60000)');
+  }
+  if (process.env.FAKE_DESCENDANT_PID_FILE) {
+    descendantScript.push(
+      `require('node:fs').writeFileSync(${JSON.stringify(process.env.FAKE_DESCENDANT_PID_FILE)}, String(process.pid))`,
+    );
+  }
+  descendantScript.push(
+    `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(process.env.FAKE_DESCENDANT_MARKER)}, 'alive'), ${Number(process.env.FAKE_DESCENDANT_MARKER_DELAY_MS ?? '700')})`,
   );
+  spawn(process.execPath, ['-e', descendantScript.join(';')], { stdio: 'ignore' });
 }
 
 if (process.env.FAKE_DOWNLOAD_HANG === '1') {

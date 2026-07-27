@@ -45,10 +45,25 @@ export function App() {
   const [quota, setQuota] = useState<PreviewQuota>();
   const [taskState, setTaskState] = useState<TaskState>({ status: 'idle' });
   const [storedTasks, setStoredTasks] = useState<StoredTask[]>(readStoredTasks);
+  const [storageDay, setStorageDay] = useState(() => shanghaiDay(Date.now()));
 
   useEffect(() => {
     window.localStorage.setItem(TASK_STORAGE_KEY, JSON.stringify(storedTasks));
   }, [storedTasks]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const currentDay = shanghaiDay(Date.now());
+      setStoredTasks((current) => tasksFromDay(current, currentDay));
+      setTaskState((current) =>
+        current.status === 'created' && shanghaiDay(current.record.createdAt) !== currentDay
+          ? { status: 'idle' }
+          : current,
+      );
+      setStorageDay(currentDay);
+    }, millisecondsUntilNextShanghaiDay(Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [storageDay]);
 
   function forgetTask(taskId: string) {
     setStoredTasks((current) => current.filter((task) => task.taskId !== taskId));
@@ -467,67 +482,143 @@ function TrackedTask({ onForget, record }: { onForget: () => void; record: Store
     );
   }
 
-  if (task.status === 'completed') {
-    return (
-      <div className="task-message is-complete">
-        <strong>MP4 已生成</strong>
-        <span>
-          {formatBytes(task.fileSize)} · {formatResetTime(task.expiresAt)} 前可下载
-        </span>
-        <Button block href={task.downloadUrl} size="large" type="primary">
-          下载 MP4
-        </Button>
-      </div>
-    );
+  return (
+    <TaskStatusView
+      actionError={actionError}
+      consecutiveFailures={consecutiveFailures}
+      isCancelling={isCancelling}
+      onCancel={() => void cancelTask()}
+      task={task}
+    />
+  );
+}
+
+function TaskStatusView({
+  actionError,
+  consecutiveFailures,
+  isCancelling,
+  onCancel,
+  task,
+}: {
+  actionError: string | undefined;
+  consecutiveFailures: number;
+  isCancelling: boolean;
+  onCancel: () => void;
+  task: DownloadTaskResponse;
+}) {
+  switch (task.status) {
+    case 'completed':
+      return (
+        <div className="task-message is-complete">
+          <strong>MP4 已生成</strong>
+          <span>
+            {formatBytes(task.fileSize)} · {formatResetTime(task.expiresAt)} 前可下载
+          </span>
+          <Button block href={task.downloadUrl} size="large" type="primary">
+            下载 MP4
+          </Button>
+        </div>
+      );
+    case 'failed':
+    case 'cancelled':
+      return (
+        <Alert
+          className="task-message"
+          description={
+            <>
+              <span>{task.error.message}</span>
+              <code>错误码：{task.error.code}</code>
+            </>
+          }
+          showIcon
+          title={task.status === 'cancelled' ? '任务已取消' : '任务失败'}
+          type={task.status === 'cancelled' ? 'info' : 'error'}
+        />
+      );
+    case 'queued':
+      return (
+        <ProcessingTaskMessage
+          actionError={actionError}
+          canCancel={task.canCancel}
+          consecutiveFailures={consecutiveFailures}
+          detail={`队列第 ${task.queuePosition} 位`}
+          isCancelling={isCancelling}
+          label="任务正在排队"
+          maxAttempts={task.maxAttempts}
+          attempt={task.attempt}
+          onCancel={onCancel}
+        />
+      );
+    case 'downloading':
+      return (
+        <ProcessingTaskMessage
+          actionError={actionError}
+          canCancel={task.canCancel}
+          consecutiveFailures={consecutiveFailures}
+          detail={`已下载 ${formatBytes(task.downloadedBytes)}`}
+          isCancelling={isCancelling}
+          label="正在下载视频"
+          maxAttempts={task.maxAttempts}
+          attempt={task.attempt}
+          onCancel={onCancel}
+          progressPercent={task.progressPercent}
+        />
+      );
+    case 'merging':
+      return (
+        <ProcessingTaskMessage
+          actionError={actionError}
+          canCancel={task.canCancel}
+          consecutiveFailures={consecutiveFailures}
+          detail={`已处理 ${formatBytes(task.downloadedBytes)}`}
+          isCancelling={isCancelling}
+          label="正在无损合并 MP4"
+          maxAttempts={task.maxAttempts}
+          attempt={task.attempt}
+          onCancel={onCancel}
+        />
+      );
   }
+}
 
-  if (task.status === 'failed' || task.status === 'cancelled') {
-    return (
-      <Alert
-        className="task-message"
-        description={
-          <>
-            <span>{task.error.message}</span>
-            <code>错误码：{task.error.code}</code>
-          </>
-        }
-        showIcon
-        title={task.status === 'cancelled' ? '任务已取消' : '任务失败'}
-        type={task.status === 'cancelled' ? 'info' : 'error'}
-      />
-    );
-  }
-
-  const label =
-    task.status === 'queued'
-      ? '任务正在排队'
-      : task.status === 'downloading'
-        ? '正在下载视频'
-        : '正在无损合并 MP4';
-  const detail =
-    task.status === 'queued'
-      ? `队列第 ${task.queuePosition} 位`
-      : task.status === 'downloading'
-        ? `已下载 ${formatBytes(task.downloadedBytes)}`
-        : `已处理 ${formatBytes(task.downloadedBytes)}`;
-
+function ProcessingTaskMessage({
+  actionError,
+  attempt,
+  canCancel,
+  consecutiveFailures,
+  detail,
+  isCancelling,
+  label,
+  maxAttempts,
+  onCancel,
+  progressPercent,
+}: {
+  actionError: string | undefined;
+  attempt: number;
+  canCancel: boolean;
+  consecutiveFailures: number;
+  detail: string;
+  isCancelling: boolean;
+  label: string;
+  maxAttempts: number;
+  onCancel: () => void;
+  progressPercent?: number;
+}) {
   return (
     <div className="task-message is-processing" aria-live="polite">
       <Spin size="small" />
       <strong>{label}</strong>
       <span>{detail}</span>
       <span className="attempt-label">
-        第 {task.attempt}/{task.maxAttempts} 次尝试
+        第 {attempt}/{maxAttempts} 次尝试
       </span>
-      {task.status === 'downloading' ? (
-        <Progress percent={task.progressPercent} size="small" />
-      ) : null}
+      {progressPercent === undefined ? null : <Progress percent={progressPercent} size="small" />}
       {consecutiveFailures > 0 ? (
         <span className="poll-warning">状态连接中断，正在自动退避重试。</span>
       ) : null}
       {actionError ? <span className="action-error">{actionError}</span> : null}
-      {task.canCancel ? (
-        <Button danger loading={isCancelling} onClick={() => void cancelTask()} size="small">
+      {canCancel ? (
+        <Button danger loading={isCancelling} onClick={onCancel} size="small">
           取消任务
         </Button>
       ) : null}
@@ -543,22 +634,36 @@ function readStoredTasks(): StoredTask[] {
   try {
     const parsed = JSON.parse(window.localStorage.getItem(TASK_STORAGE_KEY) ?? '[]') as unknown;
     if (!Array.isArray(parsed)) return [];
-    const today = shanghaiDay(Date.now());
-    return parsed
-      .filter(isStoredTask)
-      .filter((task) => shanghaiDay(task.createdAt) === today)
-      .map(({ createdAt, taskId, taskToken, title, videoId }) => ({
-        createdAt,
-        taskId,
-        taskToken,
-        title,
-        videoId,
-      }))
-      .sort((left, right) => right.createdAt - left.createdAt)
-      .slice(0, MAX_LOCAL_TASKS);
+    return tasksFromDay(parsed.filter(isStoredTask), shanghaiDay(Date.now()));
   } catch {
     return [];
   }
+}
+
+function tasksFromDay(tasks: StoredTask[], day: string): StoredTask[] {
+  return tasks
+    .filter((task) => shanghaiDay(task.createdAt) === day)
+    .map(({ createdAt, taskId, taskToken, title, videoId }) => ({
+      createdAt,
+      taskId,
+      taskToken,
+      title,
+      videoId,
+    }))
+    .sort((left, right) => right.createdAt - left.createdAt)
+    .slice(0, MAX_LOCAL_TASKS);
+}
+
+function millisecondsUntilNextShanghaiDay(now: number): number {
+  const shanghaiOffsetMs = 8 * 60 * 60 * 1_000;
+  const shanghaiDate = new Date(now + shanghaiOffsetMs);
+  const nextDay =
+    Date.UTC(
+      shanghaiDate.getUTCFullYear(),
+      shanghaiDate.getUTCMonth(),
+      shanghaiDate.getUTCDate() + 1,
+    ) - shanghaiOffsetMs;
+  return Math.max(1, nextDay - now);
 }
 
 function isStoredTask(value: unknown): value is StoredTask {

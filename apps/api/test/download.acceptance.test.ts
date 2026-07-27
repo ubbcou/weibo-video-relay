@@ -307,10 +307,14 @@ describe('protected MP4 download', () => {
   it('cancels queued and downloading tasks only for their token and source IP', async () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
     const descendantMarker = join(tmpdir(), `ifnet-descendant-${Date.now()}.txt`);
+    const descendantPidFile = join(tmpdir(), `ifnet-descendant-${Date.now()}.pid`);
     const harness = await createHttpHarness({
       externalServices: createSuccessfulExternalServices(),
       workerEnvironment: {
         FAKE_DESCENDANT_MARKER: descendantMarker,
+        FAKE_DESCENDANT_MARKER_DELAY_MS: '2000',
+        FAKE_DESCENDANT_PID_FILE: descendantPidFile,
+        FAKE_DESCENDANT_IGNORE_SIGTERM: '1',
         FAKE_DOWNLOAD_HANG: '1',
         FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
         YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
@@ -322,6 +326,7 @@ describe('protected MP4 download', () => {
     const active = await createTask(harness, previewToken, '203.0.113.45');
     const queued = await createTask(harness, previewToken, '203.0.113.45');
     await waitForStatus(harness, active, '203.0.113.45', 'downloading');
+    const descendantPid = Number(await waitForFile(descendantPidFile));
 
     expect((await cancelTask(harness, queued, '203.0.113.99')).statusCode).toBe(401);
     expect(
@@ -339,13 +344,30 @@ describe('protected MP4 download', () => {
     });
     expect((await getTask(harness, queued, '203.0.113.45')).json().status).toBe('cancelled');
 
-    const activeCancellation = await cancelTask(harness, active, '203.0.113.45');
-    expect(activeCancellation.statusCode).toBe(200);
-    expect(activeCancellation.json().status).toBe('cancelled');
-    await expect(access(join(harness.downloadsDirectory, active.taskId))).rejects.toThrow();
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
-    await expect(access(descendantMarker)).rejects.toThrow();
-    await rm(descendantMarker, { force: true });
+    try {
+      const activeCancellationPromise = cancelTask(harness, active, '203.0.113.45');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const cancelling = await getTask(harness, active, '203.0.113.45');
+      expect(cancelling.json().status).toBe('downloading');
+
+      const activeCancellation = await activeCancellationPromise;
+      expect(activeCancellation.statusCode).toBe(200);
+      expect(activeCancellation.json().status).toBe('cancelled');
+      await expect(access(join(harness.downloadsDirectory, active.taskId))).rejects.toThrow();
+      expect(() => process.kill(descendantPid, 0)).toThrow();
+      await new Promise((resolve) => setTimeout(resolve, 1_100));
+      await expect(access(descendantMarker)).rejects.toThrow();
+    } finally {
+      try {
+        process.kill(descendantPid, 'SIGKILL');
+      } catch {
+        // The expected path already terminated the descendant process group.
+      }
+      await Promise.all([
+        rm(descendantMarker, { force: true }),
+        rm(descendantPidFile, { force: true }),
+      ]);
+    }
   });
 
   it('does not retry a process that cannot start and rejects cancellation after failure', async () => {
@@ -493,6 +515,17 @@ async function waitForTask(
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`Timed out waiting for task ${task.taskId} ${expectation}`);
+}
+
+async function waitForFile(path: string): Promise<string> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      return await readFile(path, 'utf8');
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+  throw new Error(`Timed out waiting for ${path}`);
 }
 
 async function startRefererProtectedMediaServer(requiredReferer: string): Promise<string> {
