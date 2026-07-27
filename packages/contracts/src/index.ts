@@ -62,7 +62,8 @@ export interface ApiErrorResponse {
   quota?: PreviewQuota;
 }
 
-export type DownloadTaskStatus = 'queued' | 'downloading' | 'merging' | 'completed' | 'failed';
+export type DownloadTaskStatus =
+  'queued' | 'downloading' | 'merging' | 'completed' | 'failed' | 'cancelled';
 
 export interface CreateDownloadTaskResponse {
   status: 'queued';
@@ -75,7 +76,10 @@ export type DownloadErrorCode =
   | 'PREVIEW_TOKEN_EXPIRED'
   | 'DOWNLOAD_QUEUE_UNAVAILABLE'
   | 'TASK_UNAUTHORIZED'
-  | 'DOWNLOAD_FAILED';
+  | 'TASK_NOT_CANCELLABLE'
+  | 'DOWNLOAD_FAILED'
+  | 'DOWNLOAD_PROCESS_UNAVAILABLE'
+  | 'TASK_CANCELLED';
 
 export interface DownloadApiErrorResponse {
   error: {
@@ -86,28 +90,55 @@ export interface DownloadApiErrorResponse {
 
 export type DownloadTaskResponse =
   | {
+      attempt: number;
+      canCancel: true;
+      maxAttempts: number;
+      queuePosition: number;
       status: 'queued';
       taskId: string;
     }
   | {
+      attempt: number;
+      canCancel: boolean;
       downloadedBytes: number;
+      maxAttempts: number;
+      progressPercent: number;
       status: 'downloading' | 'merging';
       taskId: string;
     }
   | {
+      attempt: number;
+      canCancel: false;
       downloadUrl: string;
       expiresAt: string;
       fileSize: number;
+      maxAttempts: number;
       status: 'completed';
       taskId: string;
     }
   | {
-      error: { code: 'DOWNLOAD_FAILED'; message: string };
+      attempt: number;
+      canCancel: false;
+      error: {
+        code: 'DOWNLOAD_FAILED' | 'DOWNLOAD_PROCESS_UNAVAILABLE';
+        message: string;
+      };
+      maxAttempts: number;
       status: 'failed';
+      taskId: string;
+    }
+  | {
+      attempt: number;
+      canCancel: false;
+      error: { code: 'TASK_CANCELLED'; message: string };
+      maxAttempts: number;
+      status: 'cancelled';
       taskId: string;
     };
 
 export const DOWNLOAD_QUEUE_NAME = 'video-downloads';
+export const DOWNLOAD_CANCEL_KEY_PREFIX = 'download:cancelled:';
+export const DOWNLOAD_MAX_ATTEMPTS = 3;
 
 export interface DownloadJobData {
   clientIp: string;
@@ -127,6 +158,7 @@ export interface DownloadJobData {
 
 export interface DownloadJobProgress {
   downloadedBytes: number;
+  progressPercent: number;
   status: 'downloading' | 'merging';
 }
 

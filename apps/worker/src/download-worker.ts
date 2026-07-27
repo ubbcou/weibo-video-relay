@@ -1,11 +1,16 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-import { Queue, Worker, type Job } from 'bullmq';
+import { Queue, UnrecoverableError, Worker, type Job } from 'bullmq';
 import type { Redis } from 'ioredis';
 
-import type { DownloadJobData, DownloadJobProgress, DownloadJobResult } from '@ifnet/contracts';
+import {
+  DOWNLOAD_CANCEL_KEY_PREFIX,
+  type DownloadJobData,
+  type DownloadJobProgress,
+  type DownloadJobResult,
+} from '@ifnet/contracts';
 
 const FILE_RETENTION_MS = 30 * 60 * 1_000;
 const TASK_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -48,7 +53,7 @@ async function processDownload(
   options: DownloadWorkerOptions,
 ): Promise<DownloadJobResult> {
   if (job.id !== job.data.taskId || !TASK_ID_PATTERN.test(job.data.taskId)) {
-    throw new Error('Invalid task identifier');
+    throw new UnrecoverableError('DOWNLOAD_PROCESS_UNAVAILABLE');
   }
 
   const taskDirectory = resolve(options.downloadsDirectory, job.data.taskId);
@@ -57,33 +62,56 @@ async function processDownload(
   await mkdir(taskDirectory, { recursive: false });
 
   try {
-    await updateProgress(job, 'downloading', 0);
-    await runProcess(options.ytDlpPath, [
-      '--no-playlist',
-      '--no-part',
-      '--referer',
-      job.data.preview.sourceUrl,
-      '--output',
-      sourcePath,
-      '--',
-      job.data.preview.mediaUrl,
-    ]);
+    await throwIfCancelled(options.redis, job.data.taskId);
+    await updateProgress(job, 'downloading', 0, 0);
+    await runProcess(
+      options.ytDlpPath,
+      [
+        '--no-playlist',
+        '--no-part',
+        '--newline',
+        '--progress-template',
+        'download:ifnet:%(progress.downloaded_bytes)s:%(progress.total_bytes_estimate)s',
+        '--referer',
+        job.data.preview.sourceUrl,
+        '--output',
+        sourcePath,
+        '--',
+        job.data.preview.mediaUrl,
+      ],
+      {
+        onProgress: (downloadedBytes, totalBytes) =>
+          updateProgress(
+            job,
+            'downloading',
+            downloadedBytes,
+            calculateProgress(downloadedBytes, totalBytes ?? job.data.preview.estimatedBytes),
+          ),
+        redis: options.redis,
+        taskId: job.data.taskId,
+      },
+    );
     const downloaded = await stat(sourcePath);
 
-    await updateProgress(job, 'merging', downloaded.size);
-    await runProcess(options.ffmpegPath, [
-      '-nostdin',
-      '-y',
-      '-i',
-      sourcePath,
-      '-map',
-      '0',
-      '-c',
-      'copy',
-      '-movflags',
-      '+faststart',
-      outputPath,
-    ]);
+    await throwIfCancelled(options.redis, job.data.taskId);
+    await updateProgress(job, 'merging', downloaded.size, 100);
+    await runProcess(
+      options.ffmpegPath,
+      [
+        '-nostdin',
+        '-y',
+        '-i',
+        sourcePath,
+        '-map',
+        '0',
+        '-c',
+        'copy',
+        '-movflags',
+        '+faststart',
+        outputPath,
+      ],
+      { redis: options.redis, taskId: job.data.taskId },
+    );
     await rm(sourcePath, { force: true });
     const output = await stat(outputPath);
     const completedAt = Date.now();
@@ -93,9 +121,13 @@ async function processDownload(
       fileName: createSafeFileName(job.data.preview.title),
       fileSize: output.size,
     };
-  } catch {
+  } catch (error) {
     await rm(taskDirectory, { force: true, recursive: true });
-    throw new Error('Media process failed');
+    if (error instanceof TaskCancelledError) throw new UnrecoverableError('TASK_CANCELLED');
+    if (error instanceof ProcessStartError) {
+      throw new UnrecoverableError('DOWNLOAD_PROCESS_UNAVAILABLE');
+    }
+    throw new Error('DOWNLOAD_FAILED');
   }
 }
 
@@ -103,22 +135,132 @@ async function updateProgress(
   job: Job<DownloadJobData, DownloadJobResult, 'download'>,
   status: DownloadJobProgress['status'],
   downloadedBytes: number,
+  progressPercent: number,
 ): Promise<void> {
-  await job.updateProgress({ downloadedBytes, status });
+  await job.updateProgress({ downloadedBytes, progressPercent, status });
 }
 
-function runProcess(command: string, args: readonly string[]): Promise<void> {
+interface ProcessOptions {
+  onProgress?: (downloadedBytes: number, totalBytes: number | null) => Promise<void>;
+  redis: Redis;
+  taskId: string;
+}
+
+class ProcessStartError extends Error {}
+class TaskCancelledError extends Error {}
+
+function runProcess(
+  command: string,
+  args: readonly string[],
+  options: ProcessOptions,
+): Promise<void> {
   return new Promise((resolveProcess, rejectProcess) => {
+    let cancelled = false;
+    let checkingCancellation = false;
+    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+    let progressUpdates = Promise.resolve();
+    let stdoutBuffer = '';
     const child = spawn(command, args, {
+      detached: process.platform !== 'win32',
       shell: false,
-      stdio: 'ignore',
+      stdio: ['ignore', options.onProgress ? 'pipe' : 'ignore', 'ignore'],
     });
-    child.once('error', () => rejectProcess(new Error('Media process failed to start')));
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      stdoutBuffer += chunk;
+      const lines = stdoutBuffer.split('\n');
+      stdoutBuffer = lines.pop() ?? '';
+      for (const line of lines) {
+        const progress = parseProgress(line);
+        if (progress && options.onProgress) {
+          progressUpdates = progressUpdates.then(() =>
+            options.onProgress!(progress.downloadedBytes, progress.totalBytes),
+          );
+        }
+      }
+    });
+
+    const cancellationTimer = setInterval(() => {
+      if (checkingCancellation) return;
+      checkingCancellation = true;
+      void isCancelled(options.redis, options.taskId)
+        .then((taskCancelled) => {
+          if (!taskCancelled || cancelled) return;
+          cancelled = true;
+          forceKillTimer = terminateProcessGroup(child);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          checkingCancellation = false;
+        });
+    }, 50);
+
+    child.once('error', () => {
+      clearInterval(cancellationTimer);
+      rejectProcess(new ProcessStartError());
+    });
     child.once('close', (exitCode) => {
-      if (exitCode === 0) resolveProcess();
-      else rejectProcess(new Error('Media process exited unsuccessfully'));
+      clearInterval(cancellationTimer);
+      clearTimeout(forceKillTimer);
+      void progressUpdates
+        .catch(() => undefined)
+        .then(() => {
+          if (cancelled) {
+            rejectProcess(new TaskCancelledError());
+            return;
+          }
+          if (exitCode === 0) resolveProcess();
+          else rejectProcess(new Error('Media process exited unsuccessfully'));
+        });
     });
   });
+}
+
+async function throwIfCancelled(redis: Redis, taskId: string): Promise<void> {
+  if (await isCancelled(redis, taskId)) throw new TaskCancelledError();
+}
+
+async function isCancelled(redis: Redis, taskId: string): Promise<boolean> {
+  return (await redis.exists(`${DOWNLOAD_CANCEL_KEY_PREFIX}${taskId}`)) === 1;
+}
+
+function terminateProcessGroup(child: ChildProcess): ReturnType<typeof setTimeout> | undefined {
+  if (!child.pid) return undefined;
+  try {
+    if (process.platform === 'win32') child.kill('SIGTERM');
+    else process.kill(-child.pid, 'SIGTERM');
+  } catch {
+    child.kill('SIGTERM');
+  }
+
+  const forceKillTimer = setTimeout(() => {
+    try {
+      if (process.platform === 'win32') child.kill('SIGKILL');
+      else process.kill(-child.pid!, 'SIGKILL');
+    } catch {
+      child.kill('SIGKILL');
+    }
+  }, 1_000);
+  forceKillTimer.unref();
+  return forceKillTimer;
+}
+
+function parseProgress(
+  line: string,
+): { downloadedBytes: number; totalBytes: number | null } | null {
+  const match = line.trim().match(/^ifnet:(\d+(?:\.\d+)?):(\d+(?:\.\d+)?|NA)$/);
+  if (!match?.[1]) return null;
+  const downloadedBytes = Number(match[1]);
+  const totalBytes = match[2] && match[2] !== 'NA' ? Number(match[2]) : null;
+  if (!Number.isFinite(downloadedBytes) || (totalBytes !== null && !Number.isFinite(totalBytes))) {
+    return null;
+  }
+  return { downloadedBytes, totalBytes };
+}
+
+function calculateProgress(downloadedBytes: number, totalBytes: number | null): number {
+  if (!totalBytes || totalBytes <= 0) return 0;
+  return Math.min(100, Math.max(0, Math.round((downloadedBytes / totalBytes) * 100)));
 }
 
 function createSafeFileName(title: string): string {

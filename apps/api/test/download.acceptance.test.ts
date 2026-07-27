@@ -1,4 +1,5 @@
-import { access, readFile } from 'node:fs/promises';
+import { access, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -219,7 +220,10 @@ describe('protected MP4 download', () => {
 
     const failed = await waitForStatus(harness, task, '203.0.113.42', 'failed');
     expect(failed.json()).toEqual({
+      attempt: 3,
+      canCancel: false,
       error: { code: 'DOWNLOAD_FAILED', message: '视频生成失败，请稍后重新创建任务。' },
+      maxAttempts: 3,
       status: 'failed',
       taskId: task.taskId,
     });
@@ -258,6 +262,130 @@ describe('protected MP4 download', () => {
     const terminal = await waitForTerminalStatus(harness, task, '203.0.113.43');
     expect(terminal.json().status).toBe('completed');
   });
+
+  it('reports queue position, byte progress, percentage, and the current retry attempt', async () => {
+    const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
+    const processLog = join(tmpdir(), `ifnet-retry-${Date.now()}.log`);
+    const harness = await createHttpHarness({
+      externalServices: createExternalServices(),
+      workerEnvironment: {
+        FAKE_DOWNLOAD_DELAY_MS: '400',
+        FAKE_DOWNLOAD_FAIL_ATTEMPTS: '2',
+        FAKE_PROCESS_LOG: processLog,
+        FAKE_PROGRESS: '1',
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+
+    try {
+      const previewToken = await createPreviewToken(harness, '203.0.113.44');
+      const first = await createTask(harness, previewToken, '203.0.113.44');
+      const second = await createTask(harness, previewToken, '203.0.113.44');
+
+      const queued = await getTask(harness, second, '203.0.113.44');
+      expect(queued.json()).toMatchObject({
+        attempt: 1,
+        canCancel: true,
+        maxAttempts: 3,
+        queuePosition: 1,
+        status: 'queued',
+      });
+
+      const retrying = await waitForAttempt(harness, first, '203.0.113.44', 2);
+      expect(retrying.json()).toMatchObject({ attempt: 2, maxAttempts: 3 });
+
+      const progressing = await waitForProgress(harness, first, '203.0.113.44', 50);
+      expect(progressing.json()).toMatchObject({
+        canCancel: true,
+        downloadedBytes: 10,
+        progressPercent: 50,
+        status: 'downloading',
+      });
+
+      const completed = await waitForStatus(harness, first, '203.0.113.44', 'completed');
+      expect(completed.json()).toMatchObject({ attempt: 3, canCancel: false, maxAttempts: 3 });
+      expect((await readFile(processLog, 'utf8')).match(/download:start/g)).toHaveLength(3);
+    } finally {
+      await rm(processLog, { force: true });
+    }
+  });
+
+  it('cancels queued and downloading tasks only for their token and source IP', async () => {
+    const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
+    const descendantMarker = join(tmpdir(), `ifnet-descendant-${Date.now()}.txt`);
+    const harness = await createHttpHarness({
+      externalServices: createExternalServices(),
+      workerEnvironment: {
+        FAKE_DESCENDANT_MARKER: descendantMarker,
+        FAKE_DOWNLOAD_HANG: '1',
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+
+    const previewToken = await createPreviewToken(harness, '203.0.113.45');
+    const active = await createTask(harness, previewToken, '203.0.113.45');
+    const queued = await createTask(harness, previewToken, '203.0.113.45');
+    await waitForStatus(harness, active, '203.0.113.45', 'downloading');
+
+    expect((await cancelTask(harness, queued, '203.0.113.99')).statusCode).toBe(401);
+    expect(
+      (await cancelTask(harness, { ...queued, taskToken: 'invalid-task-token' }, '203.0.113.45'))
+        .statusCode,
+    ).toBe(401);
+
+    const queuedCancellation = await cancelTask(harness, queued, '203.0.113.45');
+    expect(queuedCancellation.statusCode).toBe(200);
+    expect(queuedCancellation.json()).toMatchObject({
+      canCancel: false,
+      error: { code: 'TASK_CANCELLED', message: '任务已取消。' },
+      status: 'cancelled',
+      taskId: queued.taskId,
+    });
+    expect((await getTask(harness, queued, '203.0.113.45')).json().status).toBe('cancelled');
+
+    const activeCancellation = await cancelTask(harness, active, '203.0.113.45');
+    expect(activeCancellation.statusCode).toBe(200);
+    expect(activeCancellation.json().status).toBe('cancelled');
+    await waitForPathAbsent(join(harness.downloadsDirectory, active.taskId));
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await expect(access(descendantMarker)).rejects.toThrow();
+    await rm(descendantMarker, { force: true });
+  });
+
+  it('does not retry a process that cannot start and rejects cancellation after failure', async () => {
+    const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
+    const harness = await createHttpHarness({
+      externalServices: createExternalServices(),
+      workerEnvironment: {
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'missing-yt-dlp'),
+      },
+    });
+    harnesses.push(harness);
+
+    const previewToken = await createPreviewToken(harness, '203.0.113.46');
+    const task = await createTask(harness, previewToken, '203.0.113.46');
+    const failed = await waitForStatus(harness, task, '203.0.113.46', 'failed');
+    expect(failed.json()).toMatchObject({
+      attempt: 1,
+      canCancel: false,
+      error: {
+        code: 'DOWNLOAD_PROCESS_UNAVAILABLE',
+        message: '下载服务暂时无法启动，请稍后重试。',
+      },
+      maxAttempts: 3,
+    });
+
+    const cancellation = await cancelTask(harness, task, '203.0.113.46');
+    expect(cancellation.statusCode).toBe(409);
+    expect(cancellation.json()).toEqual({
+      error: { code: 'TASK_NOT_CANCELLABLE', message: '当前任务状态不允许取消。' },
+    });
+  });
 });
 
 interface CreatedTask {
@@ -289,6 +417,37 @@ function getTask(harness: HttpHarness, task: CreatedTask, remoteAddress: string)
   });
 }
 
+function cancelTask(harness: HttpHarness, task: CreatedTask, remoteAddress: string) {
+  return harness.app.inject({
+    headers: { authorization: `Bearer ${task.taskToken}` },
+    method: 'DELETE',
+    remoteAddress,
+    url: `/api/tasks/${task.taskId}`,
+  });
+}
+
+async function createPreviewToken(harness: HttpHarness, remoteAddress: string): Promise<string> {
+  const preview = await harness.app.inject({
+    method: 'POST',
+    payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+    remoteAddress,
+    url: '/api/previews',
+  });
+  expect(preview.statusCode).toBe(200);
+  return preview.json().previewToken as string;
+}
+
+function createExternalServices() {
+  return {
+    inspectVideo: vi.fn(async () => createSuccessfulVideoInspection()),
+    now: vi.fn(() => Date.now()),
+    requestPinnedHttp: vi.fn(async () => ({ statusCode: 200 })),
+    resolveDns: vi.fn(async () => [{ address: '8.8.8.8', family: 4 as const }]),
+    runDownload: vi.fn(async () => ({ exitCode: 0 })),
+    runMerge: vi.fn(async () => ({ exitCode: 0 })),
+  };
+}
+
 async function waitForStatus(
   harness: HttpHarness,
   task: CreatedTask,
@@ -316,4 +475,50 @@ async function waitForTerminalStatus(
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`Timed out waiting for task ${task.taskId} to finish`);
+}
+
+async function waitForAttempt(
+  harness: HttpHarness,
+  task: CreatedTask,
+  remoteAddress: string,
+  attemptNumber: number,
+) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const response = await getTask(harness, task, remoteAddress);
+    if (response.statusCode === 200 && response.json().attempt === attemptNumber) return response;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for task ${task.taskId} attempt ${attemptNumber}`);
+}
+
+async function waitForProgress(
+  harness: HttpHarness,
+  task: CreatedTask,
+  remoteAddress: string,
+  progressPercent: number,
+) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const response = await getTask(harness, task, remoteAddress);
+    if (
+      response.statusCode === 200 &&
+      response.json().status === 'downloading' &&
+      response.json().progressPercent === progressPercent
+    ) {
+      return response;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for task ${task.taskId} progress ${progressPercent}`);
+}
+
+async function waitForPathAbsent(path: string): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      await access(path);
+    } catch {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for ${path} to be removed`);
 }

@@ -9,9 +9,15 @@ import type {
   PreviewQuota,
   PreviewSuccessResponse,
 } from '@ifnet/contracts';
-import { Alert, Button, ConfigProvider, Input, Spin } from 'antd';
+import { Alert, Button, ConfigProvider, Input, Progress, Spin } from 'antd';
 
 import { formatPreviewErrorMessage } from './preview-error.js';
+
+const TASK_STORAGE_KEY = 'ifnet:weibo-download-tasks:v1';
+const MAX_LOCAL_TASKS = 5;
+const VISIBLE_POLL_MS = 2_000;
+const HIDDEN_POLL_MS = 10_000;
+const MAX_POLL_MS = 60_000;
 
 type PreviewState =
   | { status: 'idle' }
@@ -19,53 +25,39 @@ type PreviewState =
   | { code?: PreviewErrorCode; message: string; status: 'error' }
   | { preview: PreviewSuccessResponse; status: 'success' };
 
+interface StoredTask {
+  createdAt: number;
+  taskId: string;
+  taskToken: string;
+  title: string;
+  videoId: string;
+}
+
 type TaskState =
   | { status: 'idle' }
   | { status: 'creating' }
   | { message: string; status: 'error' }
-  | { task: DownloadTaskResponse; taskToken: string; status: 'created' };
+  | { record: StoredTask; status: 'created' };
 
 export function App() {
   const [url, setUrl] = useState('');
   const [state, setState] = useState<PreviewState>({ status: 'idle' });
   const [quota, setQuota] = useState<PreviewQuota>();
   const [taskState, setTaskState] = useState<TaskState>({ status: 'idle' });
+  const [storedTasks, setStoredTasks] = useState<StoredTask[]>(readStoredTasks);
 
   useEffect(() => {
-    if (
-      taskState.status !== 'created' ||
-      taskState.task.status === 'completed' ||
-      taskState.task.status === 'failed'
-    ) {
-      return;
-    }
+    window.localStorage.setItem(TASK_STORAGE_KEY, JSON.stringify(storedTasks));
+  }, [storedTasks]);
 
-    let cancelled = false;
-    const timer = window.setTimeout(async () => {
-      try {
-        const response = await fetch(`/api/tasks/${taskState.task.taskId}`, {
-          headers: { authorization: `Bearer ${taskState.taskToken}` },
-        });
-        const result = (await response.json()) as DownloadTaskResponse | DownloadApiErrorResponse;
-        if (cancelled) return;
-        if (!response.ok || 'error' in result) {
-          setTaskState({
-            message: 'error' in result ? result.error.message : '任务状态暂时无法获取。',
-            status: 'error',
-          });
-          return;
-        }
-        setTaskState({ task: result, taskToken: taskState.taskToken, status: 'created' });
-      } catch {
-        if (!cancelled) setTaskState({ message: '任务状态暂时无法获取。', status: 'error' });
-      }
-    }, 2_000);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [taskState]);
+  function forgetTask(taskId: string) {
+    setStoredTasks((current) => current.filter((task) => task.taskId !== taskId));
+    setTaskState((current) =>
+      current.status === 'created' && current.record.taskId === taskId
+        ? { status: 'idle' }
+        : current,
+    );
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -117,15 +109,23 @@ export function App() {
         });
         return;
       }
-      setTaskState({
-        task: { status: result.status, taskId: result.taskId },
+
+      const record: StoredTask = {
+        createdAt: Date.now(),
+        taskId: result.taskId,
         taskToken: result.taskToken,
-        status: 'created',
-      });
+        title: preview.title,
+        videoId: preview.videoId,
+      };
+      setStoredTasks((current) => rememberTask(current, record));
+      setTaskState({ record, status: 'created' });
     } catch {
       setTaskState({ message: '暂时无法连接下载服务，请稍后重试。', status: 'error' });
     }
   }
+
+  const activeTaskId = taskState.status === 'created' ? taskState.record.taskId : undefined;
+  const historicalTasks = storedTasks.filter((task) => task.taskId !== activeTaskId);
 
   return (
     <ConfigProvider
@@ -202,12 +202,34 @@ export function App() {
             {state.status === 'success' ? (
               <PreviewTicket
                 onCreateTask={() => void handleCreateTask(state.preview)}
+                onForgetTask={forgetTask}
                 preview={state.preview}
                 taskState={taskState}
               />
             ) : null}
           </div>
         </section>
+
+        {historicalTasks.length > 0 ? (
+          <section className="task-history" aria-labelledby="task-history-title">
+            <div className="section-heading">
+              <div>
+                <p className="eyebrow">LOCAL / TODAY</p>
+                <h2 id="task-history-title">本机今日任务</h2>
+              </div>
+              <span>最多保留 5 条 · 仅此浏览器</span>
+            </div>
+            <div className="task-history-grid">
+              {historicalTasks.map((record) => (
+                <article className="history-card" key={record.taskId}>
+                  <p>WEIBO / {record.videoId}</p>
+                  <h3>{record.title}</h3>
+                  <TrackedTask onForget={() => forgetTask(record.taskId)} record={record} />
+                </article>
+              ))}
+            </div>
+          </section>
+        ) : null}
 
         <section className="safety-rail" aria-label="解析流程">
           <span>01 校验来源</span>
@@ -279,10 +301,12 @@ function LoadingTicket() {
 
 function PreviewTicket({
   onCreateTask,
+  onForgetTask,
   preview,
   taskState,
 }: {
   onCreateTask: () => void;
+  onForgetTask: (taskId: string) => void;
   preview: PreviewSuccessResponse;
   taskState: TaskState;
 }) {
@@ -314,7 +338,7 @@ function PreviewTicket({
         {!preview.sizeKnown ? (
           <p className="runtime-note">大小暂不可知，生成文件时仍会强制校验 500 MB 上限。</p>
         ) : null}
-        <TaskAction onCreateTask={onCreateTask} taskState={taskState} />
+        <TaskAction onCreateTask={onCreateTask} onForgetTask={onForgetTask} taskState={taskState} />
       </div>
     </article>
   );
@@ -322,9 +346,11 @@ function PreviewTicket({
 
 function TaskAction({
   onCreateTask,
+  onForgetTask,
   taskState,
 }: {
   onCreateTask: () => void;
+  onForgetTask: (taskId: string) => void;
   taskState: TaskState;
 }) {
   if (taskState.status === 'idle' || taskState.status === 'creating') {
@@ -345,7 +371,99 @@ function TaskAction({
     return <Alert className="task-message" description={taskState.message} showIcon type="error" />;
   }
 
-  const task = taskState.task;
+  return (
+    <TrackedTask onForget={() => onForgetTask(taskState.record.taskId)} record={taskState.record} />
+  );
+}
+
+function TrackedTask({ onForget, record }: { onForget: () => void; record: StoredTask }) {
+  const [task, setTask] = useState<DownloadTaskResponse>();
+  const [consecutiveFailures, setConsecutiveFailures] = useState(0);
+  const [isVisible, setIsVisible] = useState(() => document.visibilityState === 'visible');
+  const [isCancelling, setIsCancelling] = useState(false);
+  const [actionError, setActionError] = useState<string>();
+  const terminal = task ? isTerminalTask(task) : false;
+
+  useEffect(() => {
+    const handleVisibility = () => setIsVisible(document.visibilityState === 'visible');
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, []);
+
+  useEffect(() => {
+    if (terminal) return;
+    const abortController = new AbortController();
+    const baseDelay = isVisible ? VISIBLE_POLL_MS : HIDDEN_POLL_MS;
+    const pollDelay = task ? Math.min(baseDelay * 2 ** consecutiveFailures, MAX_POLL_MS) : 0;
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await fetch(`/api/tasks/${record.taskId}`, {
+          headers: { authorization: `Bearer ${record.taskToken}` },
+          signal: abortController.signal,
+        });
+        const result = (await response.json()) as DownloadTaskResponse | DownloadApiErrorResponse;
+        if (response.status === 401) {
+          onForget();
+          return;
+        }
+        if (!response.ok || !('status' in result)) throw new Error('Task poll failed');
+        setTask(result);
+        setConsecutiveFailures(0);
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return;
+        setConsecutiveFailures((current) => current + 1);
+      }
+    }, pollDelay);
+
+    return () => {
+      window.clearTimeout(timer);
+      abortController.abort();
+    };
+  }, [consecutiveFailures, isVisible, onForget, record, task, terminal]);
+
+  useEffect(() => {
+    if (task?.status !== 'completed') return;
+    const remainingMs = Date.parse(task.expiresAt) - Date.now();
+    if (remainingMs <= 0) {
+      onForget();
+      return;
+    }
+    const timer = window.setTimeout(onForget, Math.min(remainingMs, 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [onForget, task]);
+
+  async function cancelTask() {
+    if (!task?.canCancel || isCancelling) return;
+    setIsCancelling(true);
+    setActionError(undefined);
+    try {
+      const response = await fetch(`/api/tasks/${record.taskId}`, {
+        headers: { authorization: `Bearer ${record.taskToken}` },
+        method: 'DELETE',
+      });
+      const result = (await response.json()) as DownloadTaskResponse | DownloadApiErrorResponse;
+      if (!response.ok || !('status' in result)) {
+        setActionError('error' in result ? result.error.message : '任务取消失败，请稍后重试。');
+        return;
+      }
+      setTask(result);
+    } catch {
+      setActionError('任务取消失败，请检查网络后重试。');
+    } finally {
+      setIsCancelling(false);
+    }
+  }
+
+  if (!task) {
+    return (
+      <div className="task-message is-processing" aria-live="polite">
+        <Spin size="small" />
+        <strong>正在恢复任务状态</strong>
+        <span>正在安全读取本机保存的任务。</span>
+      </div>
+    );
+  }
+
   if (task.status === 'completed') {
     return (
       <div className="task-message is-complete">
@@ -359,9 +477,21 @@ function TaskAction({
       </div>
     );
   }
-  if (task.status === 'failed') {
+
+  if (task.status === 'failed' || task.status === 'cancelled') {
     return (
-      <Alert className="task-message" description={task.error.message} showIcon type="error" />
+      <Alert
+        className="task-message"
+        description={
+          <>
+            <span>{task.error.message}</span>
+            <code>错误码：{task.error.code}</code>
+          </>
+        }
+        showIcon
+        title={task.status === 'cancelled' ? '任务已取消' : '任务失败'}
+        type={task.status === 'cancelled' ? 'info' : 'error'}
+      />
     );
   }
 
@@ -371,17 +501,81 @@ function TaskAction({
       : task.status === 'downloading'
         ? '正在下载视频'
         : '正在无损合并 MP4';
+  const detail =
+    task.status === 'queued'
+      ? `队列第 ${task.queuePosition} 位`
+      : task.status === 'downloading'
+        ? `已下载 ${formatBytes(task.downloadedBytes)}`
+        : `已处理 ${formatBytes(task.downloadedBytes)}`;
+
   return (
     <div className="task-message is-processing" aria-live="polite">
       <Spin size="small" />
       <strong>{label}</strong>
-      {'downloadedBytes' in task && task.downloadedBytes > 0 ? (
-        <span>已处理 {formatBytes(task.downloadedBytes)}</span>
-      ) : (
-        <span>页面会自动刷新任务状态。</span>
-      )}
+      <span>{detail}</span>
+      <span className="attempt-label">
+        第 {task.attempt}/{task.maxAttempts} 次尝试
+      </span>
+      {task.status === 'downloading' ? (
+        <Progress percent={task.progressPercent} size="small" />
+      ) : null}
+      {consecutiveFailures > 0 ? (
+        <span className="poll-warning">状态连接中断，正在自动退避重试。</span>
+      ) : null}
+      {actionError ? <span className="action-error">{actionError}</span> : null}
+      {task.canCancel ? (
+        <Button danger loading={isCancelling} onClick={() => void cancelTask()} size="small">
+          取消任务
+        </Button>
+      ) : null}
     </div>
   );
+}
+
+function isTerminalTask(task: DownloadTaskResponse): boolean {
+  return ['completed', 'failed', 'cancelled'].includes(task.status);
+}
+
+function readStoredTasks(): StoredTask[] {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(TASK_STORAGE_KEY) ?? '[]') as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const today = shanghaiDay(Date.now());
+    return parsed
+      .filter(isStoredTask)
+      .filter((task) => shanghaiDay(task.createdAt) === today)
+      .sort((left, right) => right.createdAt - left.createdAt)
+      .slice(0, MAX_LOCAL_TASKS);
+  } catch {
+    return [];
+  }
+}
+
+function isStoredTask(value: unknown): value is StoredTask {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.createdAt === 'number' &&
+    typeof record.taskId === 'string' &&
+    typeof record.taskToken === 'string' &&
+    typeof record.title === 'string' &&
+    typeof record.videoId === 'string'
+  );
+}
+
+function rememberTask(tasks: StoredTask[], task: StoredTask): StoredTask[] {
+  return [task, ...tasks.filter((existing) => existing.taskId !== task.taskId)]
+    .sort((left, right) => right.createdAt - left.createdAt)
+    .slice(0, MAX_LOCAL_TASKS);
+}
+
+function shanghaiDay(timestamp: number): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    day: '2-digit',
+    month: '2-digit',
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+  }).format(new Date(timestamp));
 }
 
 function formatDuration(totalSeconds: number): string {
@@ -392,5 +586,7 @@ function formatDuration(totalSeconds: number): string {
 
 function formatBytes(bytes: number | null): string {
   if (bytes === null) return '大小未知';
-  return `${(bytes / 1024 / 1024).toFixed(bytes >= 100 * 1024 * 1024 ? 0 : 1)} MB`;
+  if (bytes < 1_024) return `${bytes} B`;
+  if (bytes < 1_024 * 1_024) return `${(bytes / 1_024).toFixed(1)} KB`;
+  return `${(bytes / 1_024 / 1_024).toFixed(bytes >= 100 * 1_024 * 1_024 ? 0 : 1)} MB`;
 }

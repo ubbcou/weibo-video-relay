@@ -1,0 +1,147 @@
+import { expect, test, type Page } from '@playwright/test';
+
+const preview = {
+  canCreateTask: true,
+  durationSeconds: 95,
+  estimatedBytes: 20,
+  previewToken: 'preview-token',
+  previewTokenExpiresAt: '2026-07-27T04:00:00.000Z',
+  quota: {
+    dailyRemaining: 19,
+    minuteRemaining: 9,
+    resetsAt: '2026-07-27T16:00:00.000Z',
+  },
+  resolution: '1080p',
+  selectedFormat: 'hd',
+  sizeKnown: true,
+  thumbnailUrl: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==',
+  title: '可恢复的测试视频',
+  videoId: '5054085358092320',
+};
+
+test('访客能看到队列位置、下载进度、尝试次数和独立合并状态', async ({ page }) => {
+  await routePreviewAndCreation(page, 'progress-task');
+  const responses = [
+    task('queued', { queuePosition: 2 }),
+    task('downloading', { downloadedBytes: 10, progressPercent: 50 }),
+    task('merging', { downloadedBytes: 20, progressPercent: 100 }),
+  ];
+  await page.route('**/api/tasks/progress-task', async (route) => {
+    await route.fulfill({ json: responses.shift() ?? responses.at(-1) });
+  });
+
+  await createTaskFromPage(page);
+  await expect(page.getByText('队列第 2 位')).toBeVisible({ timeout: 5_000 });
+  await expect(page.getByText('第 1/3 次尝试')).toBeVisible();
+  await expect(page.getByText('50%')).toBeVisible({ timeout: 5_000 });
+  await expect(page.getByText('已下载 10 B')).toBeVisible();
+  await expect(page.getByText('正在无损合并 MP4')).toBeVisible({ timeout: 5_000 });
+});
+
+test('访客能取消下载任务并看到稳定的取消状态', async ({ page }) => {
+  await routePreviewAndCreation(page, 'cancel-task');
+  await page.route('**/api/tasks/cancel-task', async (route) => {
+    if (route.request().method() === 'DELETE') {
+      await route.fulfill({
+        json: {
+          attempt: 1,
+          canCancel: false,
+          error: { code: 'TASK_CANCELLED', message: '任务已取消。' },
+          maxAttempts: 3,
+          status: 'cancelled',
+          taskId: 'cancel-task',
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      json: task('downloading', { downloadedBytes: 10, progressPercent: 50 }, 'cancel-task'),
+    });
+  });
+
+  await createTaskFromPage(page);
+  await page.getByRole('button', { name: '取消任务' }).click();
+  await expect(page.getByText('任务已取消', { exact: true })).toBeVisible();
+  await expect(page.getByText('错误码：TASK_CANCELLED')).toBeVisible();
+  await expect(page.getByRole('button', { name: '取消任务' })).toHaveCount(0);
+});
+
+test('同一任务的自动重试会展示当前尝试，最终失败显示安全错误码', async ({ page }) => {
+  await routePreviewAndCreation(page, 'retry-task');
+  const responses = [
+    task('downloading', { downloadedBytes: 5, progressPercent: 25 }, 'retry-task', 2),
+    {
+      attempt: 3,
+      canCancel: false,
+      error: { code: 'DOWNLOAD_FAILED', message: '视频生成失败，请稍后重新创建任务。' },
+      maxAttempts: 3,
+      status: 'failed',
+      taskId: 'retry-task',
+    },
+  ];
+  await page.route('**/api/tasks/retry-task', async (route) => {
+    await route.fulfill({ json: responses.shift() ?? responses.at(-1) });
+  });
+
+  await createTaskFromPage(page);
+  await expect(page.getByText('第 2/3 次尝试')).toBeVisible();
+  await expect(page.getByText('错误码：DOWNLOAD_FAILED')).toBeVisible({ timeout: 5_000 });
+  await expect(page.getByText('视频生成失败，请稍后重新创建任务。')).toBeVisible();
+});
+
+test('刷新页面后恢复本机当天任务且本地记录不含原始查询参数', async ({ page }) => {
+  await routePreviewAndCreation(page, 'restore-task');
+  await page.route('**/api/tasks/restore-task', async (route) => {
+    await route.fulfill({ json: task('queued', { queuePosition: 1 }, 'restore-task') });
+  });
+
+  await createTaskFromPage(page);
+  await expect(page.getByText('队列第 1 位')).toBeVisible();
+  const saved = await page.evaluate(() =>
+    window.localStorage.getItem('ifnet:weibo-download-tasks:v1'),
+  );
+  expect(saved).not.toContain('https://weibo.com');
+  expect(saved).not.toContain('preview-token');
+
+  await page.reload();
+  await expect(page.getByRole('heading', { name: '本机今日任务' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: preview.title })).toBeVisible();
+  await expect(page.getByText('队列第 1 位')).toBeVisible();
+});
+
+async function routePreviewAndCreation(page: Page, taskId: string): Promise<void> {
+  await page.route('**/api/previews', async (route) => {
+    await route.fulfill({ json: preview });
+  });
+  await page.route('**/api/tasks', async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    await route.fulfill({
+      json: { status: 'queued', taskId, taskToken: `${taskId}-token` },
+      status: 201,
+    });
+  });
+}
+
+async function createTaskFromPage(page: Page): Promise<void> {
+  await page.goto('/');
+  await page.getByLabel('微博视频链接').fill('https://weibo.com/tv/show/1034:test');
+  await page.getByRole('button', { name: '安全解析' }).click();
+  await expect(page.getByText(preview.title)).toBeVisible();
+  await page.getByRole('button', { name: '生成下载文件' }).click();
+}
+
+function task(
+  status: 'queued' | 'downloading' | 'merging',
+  values: Record<string, number>,
+  taskId = 'progress-task',
+  attempt = 1,
+) {
+  return {
+    attempt,
+    canCancel: status !== 'merging',
+    maxAttempts: 3,
+    status,
+    taskId,
+    ...values,
+  };
+}

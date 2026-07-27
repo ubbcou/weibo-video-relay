@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { appendFile, mkdir, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -21,12 +22,38 @@ if (
 if (process.env.FAKE_PROCESS_LOG) {
   await appendFile(process.env.FAKE_PROCESS_LOG, `download:start:${outputPath}\n`);
 }
+await mkdir(dirname(outputPath), { recursive: true });
+await writeFile(outputPath, Buffer.from('partial'));
+
+if (process.env.FAKE_DESCENDANT_MARKER) {
+  spawn(
+    process.execPath,
+    [
+      '-e',
+      `setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(process.env.FAKE_DESCENDANT_MARKER)}, 'alive'), 700)`,
+    ],
+    { stdio: 'ignore' },
+  );
+}
+
+if (process.env.FAKE_DOWNLOAD_HANG === '1') {
+  await delay(60_000);
+}
+
+if (process.env.FAKE_PROGRESS === '1') {
+  process.stdout.write('ifnet:10:20\n');
+}
 await delay(Number(process.env.FAKE_DOWNLOAD_DELAY_MS ?? '25'));
-if (process.env.FAKE_DOWNLOAD_FAIL === '1') {
+let shouldFail = process.env.FAKE_DOWNLOAD_FAIL === '1';
+if (process.env.FAKE_DOWNLOAD_FAIL_ATTEMPTS && process.env.FAKE_PROCESS_LOG) {
+  const log = await readFile(process.env.FAKE_PROCESS_LOG, 'utf8');
+  const startedAttempts = log.match(/download:start/g)?.length ?? 0;
+  shouldFail ||= startedAttempts <= Number(process.env.FAKE_DOWNLOAD_FAIL_ATTEMPTS);
+}
+if (shouldFail) {
   process.stderr.write(`upstream-secret ${outputPath}\n`);
   process.exit(7);
 }
-await mkdir(dirname(outputPath), { recursive: true });
 await writeFile(outputPath, Buffer.from('fake-downloaded-mp4'));
 if (process.env.FAKE_PROCESS_LOG) {
   await appendFile(process.env.FAKE_PROCESS_LOG, `download:end:${outputPath}\n`);

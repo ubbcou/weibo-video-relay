@@ -5,6 +5,8 @@ import type { Redis } from 'ioredis';
 
 import {
   DOWNLOAD_QUEUE_NAME,
+  DOWNLOAD_CANCEL_KEY_PREFIX,
+  DOWNLOAD_MAX_ATTEMPTS,
   type CreateDownloadTaskResponse,
   type DownloadJobData,
   type DownloadJobProgress,
@@ -34,6 +36,9 @@ interface TaskAuthorizationInput {
 export interface DownloadTaskService {
   authorizeDownload: (input: TaskAuthorizationInput) => Promise<AuthorizedDownload | null>;
   close: () => Promise<void>;
+  cancelTask: (
+    input: TaskAuthorizationInput,
+  ) => Promise<DownloadTaskSnapshot | 'not-cancellable' | null>;
   createTask: (input: {
     clientIp: string;
     now: number;
@@ -66,6 +71,33 @@ export function createBullDownloadTaskService(
       };
     },
     close: async () => queue.close(),
+    cancelTask: async (input) => {
+      const job = await getAuthorizedJob(queue, input);
+      if (!job) {
+        return (await getAuthorizedCancellation(redis, input)) ? 'not-cancellable' : null;
+      }
+
+      const state = await job.getState();
+      const progress = job.progress as Partial<DownloadJobProgress>;
+      if (state !== 'waiting' && state !== 'delayed' && state !== 'active') {
+        return 'not-cancellable';
+      }
+      if (state === 'active' && progress.status !== 'downloading') {
+        return 'not-cancellable';
+      }
+
+      const cancellation = createCancellationRecord(job.data, job.attemptsMade, input.now);
+      await redis.set(
+        cancellationKey(input.taskId),
+        JSON.stringify(cancellation),
+        'EX',
+        24 * 60 * 60,
+      );
+      if (state !== 'active') {
+        await job.remove().catch(() => undefined);
+      }
+      return createCancelledSnapshot(job);
+    },
     createTask: async ({ clientIp, now, preview }) => {
       const taskId = randomUUID();
       const taskToken = randomBytes(32).toString('base64url');
@@ -79,28 +111,62 @@ export function createBullDownloadTaskService(
           taskId,
           tokenHash: hashTaskToken(taskToken),
         },
-        { jobId: taskId, removeOnComplete: false, removeOnFail: false },
+        {
+          attempts: DOWNLOAD_MAX_ATTEMPTS,
+          backoff: { delay: 100, type: 'exponential' },
+          jobId: taskId,
+          removeOnComplete: false,
+          removeOnFail: false,
+        },
       );
       return { status: 'queued', taskId, taskToken };
     },
     getTask: async (input) => {
       const job = await getAuthorizedJob(queue, input);
-      if (!job) return null;
+      if (!job) {
+        const cancellation = await getAuthorizedCancellation(redis, input);
+        return cancellation
+          ? createCancelledSnapshot({
+              attemptsMade: cancellation.attemptsMade,
+              data: cancellation,
+              id: cancellation.taskId,
+              opts: { attempts: DOWNLOAD_MAX_ATTEMPTS },
+            })
+          : null;
+      }
+
+      if (await getAuthorizedCancellation(redis, input)) {
+        return createCancelledSnapshot(job);
+      }
 
       const state = await job.getState();
+      const attempt = getAttempt(job.attemptsMade, state);
+      const maxAttempts = job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS;
       if (state === 'completed' && job.returnvalue) {
         if (job.returnvalue.expiresAt <= input.now) return null;
         return {
           downloadUrl: `/api/tasks/${input.taskId}/download`,
+          attempt,
+          canCancel: false,
           expiresAt: new Date(job.returnvalue.expiresAt).toISOString(),
           fileSize: job.returnvalue.fileSize,
+          maxAttempts,
           status: 'completed',
           taskId: input.taskId,
         };
       }
       if (state === 'failed') {
+        const processUnavailable = job.failedReason === 'DOWNLOAD_PROCESS_UNAVAILABLE';
         return {
-          error: { code: 'DOWNLOAD_FAILED', message: '视频生成失败，请稍后重新创建任务。' },
+          attempt,
+          canCancel: false,
+          error: processUnavailable
+            ? {
+                code: 'DOWNLOAD_PROCESS_UNAVAILABLE',
+                message: '下载服务暂时无法启动，请稍后重试。',
+              }
+            : { code: 'DOWNLOAD_FAILED', message: '视频生成失败，请稍后重新创建任务。' },
+          maxAttempts,
           status: 'failed',
           taskId: input.taskId,
         };
@@ -108,18 +174,89 @@ export function createBullDownloadTaskService(
       if (state === 'active') {
         const progress = job.progress as Partial<DownloadJobProgress>;
         return {
+          attempt,
+          canCancel: progress.status !== 'merging',
           downloadedBytes: Number(progress.downloadedBytes ?? 0),
+          maxAttempts,
+          progressPercent: Number(progress.progressPercent ?? 0),
           status: progress.status === 'merging' ? 'merging' : 'downloading',
           taskId: input.taskId,
         };
       }
-      return { status: 'queued', taskId: input.taskId };
+      const waiting = await queue.getWaiting(0, -1);
+      const queueIndex = waiting.findIndex((waitingJob) => waitingJob.id === input.taskId);
+      return {
+        attempt,
+        canCancel: true,
+        maxAttempts,
+        queuePosition: Math.max(1, queueIndex + 1),
+        status: 'queued',
+        taskId: input.taskId,
+      };
     },
     start: async () => {
       await queue.setGlobalConcurrency(1);
       await queue.waitUntilReady();
     },
   };
+}
+
+interface CancellationRecord extends DownloadJobData {
+  attemptsMade: number;
+  cancelledAt: number;
+}
+
+function cancellationKey(taskId: string): string {
+  return `${DOWNLOAD_CANCEL_KEY_PREFIX}${taskId}`;
+}
+
+function createCancellationRecord(
+  data: DownloadJobData,
+  attemptsMade: number,
+  cancelledAt: number,
+): CancellationRecord {
+  return { ...data, attemptsMade, cancelledAt };
+}
+
+async function getAuthorizedCancellation(
+  redis: Redis,
+  input: TaskAuthorizationInput,
+): Promise<CancellationRecord | null> {
+  const raw = await redis.get(cancellationKey(input.taskId));
+  if (!raw) return null;
+  try {
+    const record = JSON.parse(raw) as CancellationRecord;
+    if (
+      record.taskId !== input.taskId ||
+      record.clientIp !== input.clientIp ||
+      !taskTokensMatch(record.tokenHash, input.taskToken)
+    ) {
+      return null;
+    }
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+function createCancelledSnapshot(job: {
+  attemptsMade: number;
+  data: DownloadJobData;
+  id?: string;
+  opts: { attempts?: number };
+}): DownloadTaskSnapshot {
+  return {
+    attempt: Math.max(1, job.attemptsMade + 1),
+    canCancel: false,
+    error: { code: 'TASK_CANCELLED', message: '任务已取消。' },
+    maxAttempts: job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS,
+    status: 'cancelled',
+    taskId: job.data.taskId,
+  };
+}
+
+function getAttempt(attemptsMade: number, state: string): number {
+  return Math.max(1, attemptsMade + (state === 'failed' ? 0 : 1));
 }
 
 export function hashTaskToken(token: string): string {

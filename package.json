@@ -5,7 +5,7 @@
   "packageManager": "pnpm@10.15.1",
   "scripts": {
     "build": "pnpm -r build",
-    "check": "pnpm format:check && pnpm typecheck && pnpm test && pnpm build && pnpm test:acceptance",
+    "check": "pnpm format:check && pnpm typecheck && pnpm test && pnpm build && pnpm test:acceptance && pnpm test:e2e",
     "dev": "docker compose up --build",
     "dev:down": "docker compose down",
     "format": "prettier --write .",
@@ -13,9 +13,11 @@
     "pretypecheck": "pnpm --filter @ifnet/contracts build",
     "test": "vitest run",
     "test:acceptance": "pnpm --filter @ifnet/worker... build && vitest run --config vitest.acceptance.config.ts",
+    "test:e2e": "playwright test",
     "typecheck": "pnpm -r typecheck"
   },
   "devDependencies": {
+    "@playwright/test": "^1.62.0",
     "@types/node": "^26.1.1",
     "prettier": "^3.9.6",
     "tsx": "^4.23.1",

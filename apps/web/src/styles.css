@@ -363,6 +363,38 @@ h1 span {
   align-items: center;
 }
 
+.task-message.is-processing .ant-progress,
+.task-message.is-processing .ant-btn,
+.task-message.is-processing .poll-warning,
+.task-message.is-processing .action-error {
+  grid-column: 1 / -1;
+}
+
+.task-message.is-processing .attempt-label {
+  grid-column: 2;
+  font-family: 'SFMono-Regular', Consolas, monospace;
+}
+
+.task-message.is-processing .ant-btn {
+  justify-self: start;
+  margin-top: 5px;
+}
+
+.task-message .ant-alert-description {
+  display: grid;
+  gap: 5px;
+}
+
+.task-message code {
+  color: #687b82;
+  font-size: 11px;
+}
+
+.poll-warning,
+.action-error {
+  color: #9b4d27 !important;
+}
+
 .task-message.is-processing > span,
 .task-message.is-complete > span {
   grid-column: 2;
@@ -403,6 +435,66 @@ h1 span {
   color: #9b4d27;
   font-size: 12px;
   line-height: 1.6;
+}
+
+.task-history {
+  padding: 44px 0 56px;
+  border-top: 1px solid #aebfba;
+}
+
+.section-heading {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 24px;
+  margin-bottom: 24px;
+}
+
+.section-heading .eyebrow {
+  margin-bottom: 8px;
+}
+
+.section-heading h2 {
+  margin: 0;
+  font-family: 'Avenir Next', 'PingFang SC', sans-serif;
+  font-size: clamp(28px, 4vw, 44px);
+  font-weight: 560;
+  letter-spacing: -0.04em;
+}
+
+.section-heading > span {
+  color: #687b82;
+  font-size: 12px;
+}
+
+.task-history-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.history-card {
+  min-width: 0;
+  padding: 22px;
+  border: 1px solid #829893;
+  background: rgba(248, 250, 246, 0.7);
+}
+
+.history-card > p {
+  margin: 0 0 8px;
+  color: #d9512c;
+  font:
+    11px/1.4 'SFMono-Regular',
+    Consolas,
+    monospace;
+  overflow-wrap: anywhere;
+}
+
+.history-card h3 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 560;
+  overflow-wrap: anywhere;
 }
 
 .safety-rail {
@@ -479,6 +571,15 @@ footer p {
   .ticket-stage {
     min-height: 430px;
     box-shadow: 10px 10px 0 rgba(74, 112, 128, 0.11);
+  }
+
+  .section-heading {
+    align-items: start;
+    flex-direction: column;
+  }
+
+  .task-history-grid {
+    grid-template-columns: 1fr;
   }
 
   .empty-ticket,

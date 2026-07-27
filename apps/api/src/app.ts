@@ -239,6 +239,28 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
     return reply.code(200).send(task);
   });
 
+  app.delete<{ Params: { taskId: string } }>('/api/tasks/:taskId', async (request, reply) => {
+    if (!dependencies.downloadTasks) {
+      return sendDownloadUnavailable(reply);
+    }
+    const taskToken = readBearerToken(request.headers.authorization);
+    if (!taskToken) return sendTaskUnauthorized(reply);
+
+    const result = await dependencies.downloadTasks.cancelTask({
+      clientIp: request.ip,
+      now: dependencies.externalServices.now(),
+      taskId: request.params.taskId,
+      taskToken,
+    });
+    if (!result) return sendTaskUnauthorized(reply);
+    if (result === 'not-cancellable') {
+      return reply.code(409).send({
+        error: { code: 'TASK_NOT_CANCELLABLE', message: '当前任务状态不允许取消。' },
+      });
+    }
+    return reply.code(200).send(result);
+  });
+
   app.get<{ Params: { taskId: string } }>('/api/tasks/:taskId/download', async (request, reply) => {
     if (!dependencies.downloadTasks) {
       return sendDownloadUnavailable(reply);
