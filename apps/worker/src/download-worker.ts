@@ -69,22 +69,32 @@ async function processDownload(
   }
 
   const accounting = options.accounting ?? createRedisDownloadAccountingStore(options.redis);
-  await accounting.markActive(job.data.taskId);
-
-  if (job.data.reusedArtifact) {
-    await accounting.settleCompleted(job.data.taskId, job.data.reusedArtifact);
-    return {
-      completedAt: Date.now(),
-      ...job.data.reusedArtifact,
-    };
-  }
-
   const taskDirectory = resolve(options.downloadsDirectory, job.data.taskId);
   const sourcePath = resolve(taskDirectory, 'source.mp4');
   const outputPath = resolve(taskDirectory, 'video.mp4');
-  await mkdir(taskDirectory, { recursive: false });
 
   try {
+    await accounting.markActive(job.data.taskId);
+    if (job.data.reusedArtifact) {
+      if (
+        job.data.reusedArtifact.expiresAt <= Date.now() ||
+        !TASK_ID_PATTERN.test(job.data.reusedArtifact.storageTaskId)
+      ) {
+        throw new StaleReusableArtifactError();
+      }
+      await stat(
+        resolve(options.downloadsDirectory, job.data.reusedArtifact.storageTaskId, 'video.mp4'),
+      ).catch(() => {
+        throw new StaleReusableArtifactError();
+      });
+      await accounting.settleCompleted(job.data.taskId, job.data.reusedArtifact);
+      return {
+        completedAt: Date.now(),
+        ...job.data.reusedArtifact,
+      };
+    }
+
+    await mkdir(taskDirectory, { recursive: false });
     await throwIfCancelled(options.redis, job.data.taskId);
     await updateProgress(job, 'downloading', 0, 0);
     await runProcess(
@@ -157,10 +167,12 @@ async function processDownload(
       await accounting.settleFailed(job.data.taskId);
       throw new UnrecoverableError('DOWNLOAD_PROCESS_UNAVAILABLE');
     }
+    if (error instanceof StaleReusableArtifactError) {
+      await accounting.settleFailed(job.data.taskId);
+      throw new UnrecoverableError('DOWNLOAD_FAILED');
+    }
     const maxAttempts = job.opts.attempts ?? 1;
-    if (job.attemptsMade + 1 < maxAttempts) {
-      await accounting.markRetry(job.data.taskId, Date.now());
-    } else {
+    if (job.attemptsMade + 1 >= maxAttempts) {
       await accounting.settleFailed(job.data.taskId);
     }
     throw new Error('DOWNLOAD_FAILED');
@@ -183,6 +195,7 @@ interface ProcessOptions {
 }
 
 class ProcessStartError extends Error {}
+class StaleReusableArtifactError extends Error {}
 class TaskCancelledError extends Error {}
 
 function runProcess(

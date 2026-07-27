@@ -45,7 +45,6 @@ export interface DownloadAccountingStore {
   }): Promise<AdmissionDecision>;
   getQuota(clientIp: string, now: number): Promise<DownloadQuota>;
   markActive(taskId: string): Promise<void>;
-  markRetry(taskId: string, now: number): Promise<void>;
   rollbackAdmission(taskId: string): Promise<void>;
   settleCancelled(taskId: string): Promise<void>;
   settleCompleted(taskId: string, artifact: ReusableArtifact): Promise<void>;
@@ -62,6 +61,8 @@ local daily = tonumber(redis.call('GET', KEYS[2]) or '0')
 local globalBytes = tonumber(redis.call('GET', KEYS[3]) or '0')
 local ipQueued = redis.call('ZCARD', KEYS[5])
 local globalQueued = redis.call('ZCARD', KEYS[4])
+local globalOutstanding = redis.call('ZCARD', KEYS[9])
+local ipOutstanding = redis.call('ZCARD', KEYS[10])
 local artifactRaw = redis.call('GET', KEYS[7])
 local artifact = nil
 if artifactRaw then
@@ -77,12 +78,12 @@ local reservation = artifact and 0 or tonumber(ARGV[6])
 local rejection = 0
 if minute >= tonumber(ARGV[1]) then rejection = 1
 elseif daily >= tonumber(ARGV[2]) then rejection = 2
-elseif ipQueued >= tonumber(ARGV[3]) then rejection = 3
-elseif globalQueued >= tonumber(ARGV[4]) then rejection = 4
+elseif ipQueued >= tonumber(ARGV[3]) or ipOutstanding >= tonumber(ARGV[11]) then rejection = 3
+elseif globalQueued >= tonumber(ARGV[4]) or globalOutstanding >= tonumber(ARGV[12]) then rejection = 4
 elseif globalBytes + reservation > tonumber(ARGV[5]) then rejection = 5
 end
 if rejection ~= 0 then
-  return {0, rejection, minute, daily, globalQueued, globalBytes, artifactRaw or ''}
+  return {0, rejection, minute, daily, globalQueued, globalBytes, globalOutstanding, artifactRaw or ''}
 end
 minute = redis.call('INCR', KEYS[1])
 daily = redis.call('INCR', KEYS[2])
@@ -94,6 +95,8 @@ if reservation > 0 then
 end
 redis.call('ZADD', KEYS[4], ARGV[7], ARGV[9])
 redis.call('ZADD', KEYS[5], ARGV[7], ARGV[9])
+redis.call('ZADD', KEYS[9], ARGV[7], ARGV[9])
+redis.call('ZADD', KEYS[10], ARGV[7], ARGV[9])
 redis.call('HSET', KEYS[6],
   'state', 'queued',
   'minuteKey', KEYS[1],
@@ -102,11 +105,13 @@ redis.call('HSET', KEYS[6],
   'globalQueuedKey', KEYS[4],
   'ipQueuedKey', KEYS[5],
   'ipActiveKey', KEYS[8],
+  'globalOutstandingKey', KEYS[9],
+  'ipOutstandingKey', KEYS[10],
   'artifactKey', KEYS[7],
   'reservation', reservation,
   'cacheHit', artifact and 1 or 0)
 redis.call('EXPIRE', KEYS[6], ARGV[10])
-return {1, 0, minute, daily, globalQueued + 1, globalBytes, artifactRaw or ''}
+return {1, 0, minute, daily, globalQueued + 1, globalBytes, globalOutstanding + 1, artifactRaw or ''}
 `;
 
 const READ_QUOTA_SCRIPT = `
@@ -114,7 +119,8 @@ return {
   tonumber(redis.call('GET', KEYS[1]) or '0'),
   tonumber(redis.call('GET', KEYS[2]) or '0'),
   redis.call('ZCARD', KEYS[3]),
-  tonumber(redis.call('GET', KEYS[4]) or '0')
+  tonumber(redis.call('GET', KEYS[4]) or '0'),
+  redis.call('ZCARD', KEYS[5])
 }
 `;
 
@@ -125,6 +131,8 @@ local dailyKey = redis.call('HGET', KEYS[1], 'dailyKey')
 local bytesKey = redis.call('HGET', KEYS[1], 'bytesKey')
 local globalQueuedKey = redis.call('HGET', KEYS[1], 'globalQueuedKey')
 local ipQueuedKey = redis.call('HGET', KEYS[1], 'ipQueuedKey')
+local globalOutstandingKey = redis.call('HGET', KEYS[1], 'globalOutstandingKey')
+local ipOutstandingKey = redis.call('HGET', KEYS[1], 'ipOutstandingKey')
 local reservation = tonumber(redis.call('HGET', KEYS[1], 'reservation') or '0')
 local function decrement(key, amount)
   local current = tonumber(redis.call('GET', key) or '0')
@@ -135,6 +143,8 @@ decrement(dailyKey, 1)
 if reservation > 0 then decrement(bytesKey, reservation) end
 redis.call('ZREM', globalQueuedKey, ARGV[1])
 redis.call('ZREM', ipQueuedKey, ARGV[1])
+redis.call('ZREM', globalOutstandingKey, ARGV[1])
+redis.call('ZREM', ipOutstandingKey, ARGV[1])
 redis.call('DEL', KEYS[1])
 return 1
 `;
@@ -151,30 +161,22 @@ redis.call('HSET', KEYS[1], 'state', 'active')
 return 1
 `;
 
-const MARK_RETRY_SCRIPT = `
-if redis.call('HGET', KEYS[1], 'state') ~= 'active' then return 0 end
-local globalQueuedKey = redis.call('HGET', KEYS[1], 'globalQueuedKey')
-local ipQueuedKey = redis.call('HGET', KEYS[1], 'ipQueuedKey')
-local ipActiveKey = redis.call('HGET', KEYS[1], 'ipActiveKey')
-if redis.call('GET', ipActiveKey) == ARGV[1] then redis.call('DEL', ipActiveKey) end
-redis.call('ZADD', globalQueuedKey, ARGV[2], ARGV[1])
-redis.call('ZADD', ipQueuedKey, ARGV[2], ARGV[1])
-redis.call('HSET', KEYS[1], 'state', 'queued')
-return 1
-`;
-
 const SETTLE_SCRIPT = `
 local state = redis.call('HGET', KEYS[1], 'state')
 if not state or state == 'settled' then return 0 end
 local globalQueuedKey = redis.call('HGET', KEYS[1], 'globalQueuedKey')
 local ipQueuedKey = redis.call('HGET', KEYS[1], 'ipQueuedKey')
 local ipActiveKey = redis.call('HGET', KEYS[1], 'ipActiveKey')
+local globalOutstandingKey = redis.call('HGET', KEYS[1], 'globalOutstandingKey')
+local ipOutstandingKey = redis.call('HGET', KEYS[1], 'ipOutstandingKey')
 local bytesKey = redis.call('HGET', KEYS[1], 'bytesKey')
 local artifactKey = redis.call('HGET', KEYS[1], 'artifactKey')
 local reservation = tonumber(redis.call('HGET', KEYS[1], 'reservation') or '0')
 local cacheHit = tonumber(redis.call('HGET', KEYS[1], 'cacheHit') or '0')
 redis.call('ZREM', globalQueuedKey, ARGV[1])
 redis.call('ZREM', ipQueuedKey, ARGV[1])
+redis.call('ZREM', globalOutstandingKey, ARGV[1])
+redis.call('ZREM', ipOutstandingKey, ARGV[1])
 if redis.call('GET', ipActiveKey) == ARGV[1] then redis.call('DEL', ipActiveKey) end
 if cacheHit == 0 then
   local current = tonumber(redis.call('GET', bytesKey) or '0')
@@ -203,7 +205,7 @@ export function createRedisDownloadAccountingStore(
       const reservation = input.estimatedBytes ?? DOWNLOAD_UNKNOWN_SIZE_RESERVATION;
       const raw = await redis.eval(
         ADMIT_SCRIPT,
-        8,
+        10,
         `${prefix}:quota:minute:${clientKey}:${window.minute}`,
         `${prefix}:quota:daily:${clientKey}:${window.day}`,
         `${prefix}:bytes:${window.day}`,
@@ -212,6 +214,8 @@ export function createRedisDownloadAccountingStore(
         taskKey(input.taskId),
         artifactKey(input.cacheKey),
         `${prefix}:active:ip:${clientKey}`,
+        `${prefix}:outstanding:global`,
+        `${prefix}:outstanding:ip:${clientKey}`,
         DOWNLOAD_MINUTE_LIMIT,
         DOWNLOAD_DAILY_LIMIT,
         2,
@@ -222,14 +226,23 @@ export function createRedisDownloadAccountingStore(
         COUNTER_TTL_SECONDS,
         input.taskId,
         TASK_TTL_SECONDS,
+        3,
+        DOWNLOAD_GLOBAL_QUEUE_LIMIT + 1,
       );
-      const [allowed, rejection, minute, daily, queued, bytes, artifactRaw] = rawNumbers(raw);
-      const quota = createQuota(minute, daily, queued, bytes, window.resetsAt);
-      if (allowed === 1) {
-        const artifact = parseArtifact(artifactRaw);
+      const result = decodeAdmissionResult(raw);
+      const quota = createQuota(
+        result.minuteCount,
+        result.dailyCount,
+        result.globalQueued,
+        result.globalBytes,
+        result.globalOutstanding,
+        window.resetsAt,
+      );
+      if (result.allowed) {
+        const artifact = parseArtifact(result.artifactRaw);
         return artifact ? { allowed: true, artifact, quota } : { allowed: true, quota };
       }
-      const limit = rejectionToLimit(rejection);
+      const limit = rejectionToLimit(result.rejection);
       return {
         allowed: false,
         limit,
@@ -242,20 +255,25 @@ export function createRedisDownloadAccountingStore(
       const clientKey = hashed(clientIp);
       const raw = await redis.eval(
         READ_QUOTA_SCRIPT,
-        4,
+        5,
         `${prefix}:quota:minute:${clientKey}:${window.minute}`,
         `${prefix}:quota:daily:${clientKey}:${window.day}`,
         `${prefix}:queued:global`,
         `${prefix}:bytes:${window.day}`,
+        `${prefix}:outstanding:global`,
       );
-      const [minute, daily, queued, bytes] = rawNumbers(raw);
-      return createQuota(minute, daily, queued, bytes, window.resetsAt);
+      const result = decodeQuotaResult(raw);
+      return createQuota(
+        result.minuteCount,
+        result.dailyCount,
+        result.globalQueued,
+        result.globalBytes,
+        result.globalOutstanding,
+        window.resetsAt,
+      );
     },
     async markActive(taskId) {
       await redis.eval(MARK_ACTIVE_SCRIPT, 1, taskKey(taskId), taskId, 30 * 60);
-    },
-    async markRetry(taskId, now) {
-      await redis.eval(MARK_RETRY_SCRIPT, 1, taskKey(taskId), taskId, now);
     },
     async rollbackAdmission(taskId) {
       await redis.eval(ROLLBACK_SCRIPT, 1, taskKey(taskId), taskId);
@@ -290,17 +308,48 @@ export function createRedisDownloadAccountingStore(
   }
 }
 
-function rawNumbers(raw: unknown): [number, number, number, number, number, number, unknown] {
+function rawValues(raw: unknown): unknown[] {
+  return Array.isArray(raw) ? raw : [];
+}
+
+function decodeAdmissionResult(raw: unknown): {
+  allowed: boolean;
+  artifactRaw: unknown;
+  dailyCount: number;
+  globalBytes: number;
+  globalOutstanding: number;
+  globalQueued: number;
+  minuteCount: number;
+  rejection: number;
+} {
+  const values = rawValues(raw);
+  return {
+    allowed: Number(values[0] ?? 0) === 1,
+    rejection: Number(values[1] ?? 0),
+    minuteCount: Number(values[2] ?? 0),
+    dailyCount: Number(values[3] ?? 0),
+    globalQueued: Number(values[4] ?? 0),
+    globalBytes: Number(values[5] ?? 0),
+    globalOutstanding: Number(values[6] ?? 0),
+    artifactRaw: values[7],
+  };
+}
+
+function decodeQuotaResult(raw: unknown): {
+  dailyCount: number;
+  globalBytes: number;
+  globalOutstanding: number;
+  globalQueued: number;
+  minuteCount: number;
+} {
   const values = Array.isArray(raw) ? raw : [];
-  return [
-    Number(values[0] ?? 0),
-    Number(values[1] ?? 0),
-    Number(values[2] ?? 0),
-    Number(values[3] ?? 0),
-    Number(values[4] ?? 0),
-    Number(values[5] ?? 0),
-    values[6],
-  ];
+  return {
+    minuteCount: Number(values[0] ?? 0),
+    dailyCount: Number(values[1] ?? 0),
+    globalQueued: Number(values[2] ?? 0),
+    globalBytes: Number(values[3] ?? 0),
+    globalOutstanding: Number(values[4] ?? 0),
+  };
 }
 
 function parseArtifact(raw: unknown): ReusableArtifact | undefined {
@@ -352,12 +401,19 @@ function createQuota(
   daily: number,
   globalQueued: number,
   globalBytes: number,
+  globalOutstanding: number,
   resetsAt: string,
 ): DownloadQuota {
   return {
     dailyRemaining: Math.max(0, DOWNLOAD_DAILY_LIMIT - daily),
     globalBytesRemaining: Math.max(0, DOWNLOAD_GLOBAL_DAILY_BYTES_LIMIT - globalBytes),
-    globalQueueRemaining: Math.max(0, DOWNLOAD_GLOBAL_QUEUE_LIMIT - globalQueued),
+    globalQueueRemaining: Math.max(
+      0,
+      Math.min(
+        DOWNLOAD_GLOBAL_QUEUE_LIMIT - globalQueued,
+        DOWNLOAD_GLOBAL_QUEUE_LIMIT + 1 - globalOutstanding,
+      ),
+    ),
     minuteRemaining: Math.max(0, DOWNLOAD_MINUTE_LIMIT - minute),
     resetsAt,
   };

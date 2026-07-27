@@ -1,7 +1,10 @@
+import { createHash } from 'node:crypto';
+import { chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Redis } from 'ioredis';
 
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
@@ -271,6 +274,91 @@ describe('download usage quotas', () => {
       10 * 1024 ** 3 - 500 * 1024 ** 2,
     );
   });
+
+  it('does not complete a cache reuse task after its source artifact expires in the queue', async () => {
+    const now = Date.now();
+    const harness = await createHttpHarness({
+      externalServices: createSuccessfulExternalServices({
+        inspectVideo: vi.fn(async ({ url }) => ({
+          ...createSuccessfulVideoInspection(),
+          videoId: url.href.includes('second') ? 'second-video' : 'first-video',
+        })),
+        now: vi.fn(() => now),
+      }),
+      workerEnvironment: {
+        FAKE_DOWNLOAD_DELAY_MS: '250',
+        FAKE_MERGE_DELAY_MS: '250',
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+    const firstIp = '203.0.113.67';
+    const firstPreview = await createPreviewToken(harness, firstIp);
+    const first = await createTask(harness, firstPreview, firstIp);
+    const firstCompleted = await waitForTaskStatusResponse(
+      harness,
+      first.json(),
+      firstIp,
+      'completed',
+    );
+
+    const blockerIp = '203.0.113.68';
+    const blockerPreview = await createPreviewToken(
+      harness,
+      blockerIp,
+      'https://weibo.com/tv/show/1034:second',
+    );
+    const blocker = await createTask(harness, blockerPreview, blockerIp);
+    await waitForTaskStatus(harness, blocker.json(), blockerIp, 'downloading');
+
+    const redis = new Redis(harness.redisUrl, { maxRetriesPerRequest: 1 });
+    try {
+      const artifactKey = `download-accounting:artifact:${createHash('sha256')
+        .update('first-video:mp4-1080p')
+        .digest('hex')}`;
+      await redis.set(
+        artifactKey,
+        JSON.stringify({
+          expiresAt: Date.now() + 100,
+          fileName: '测试视频.mp4',
+          fileSize: firstCompleted.json().fileSize,
+          storageTaskId: first.json().taskId,
+        }),
+        'PX',
+        5_000,
+      );
+      const reusedIp = '203.0.113.69';
+      const reused = await createTask(harness, firstPreview, reusedIp);
+      expect(reused.statusCode).toBe(201);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const failed = await waitForTaskStatusResponse(harness, reused.json(), reusedIp, 'failed');
+      expect(failed.json()).toMatchObject({ error: { code: 'DOWNLOAD_FAILED' } });
+      expect((await getQuota(harness, reusedIp)).dailyRemaining).toBe(4);
+    } finally {
+      redis.disconnect();
+    }
+  });
+
+  it('releases the reservation when task directory initialization fails', async () => {
+    const now = Date.now();
+    const clientIp = '203.0.113.70';
+    const harness = await createQuotaHarness(() => now);
+    harnesses.push(harness);
+    await chmod(harness.downloadsDirectory, 0o500);
+    try {
+      const previewToken = await createPreviewToken(harness, clientIp);
+      const task = await createTask(harness, previewToken, clientIp);
+      expect(task.statusCode).toBe(201);
+      await waitForTaskStatus(harness, task.json(), clientIp, 'failed');
+      expect(await getQuota(harness, clientIp)).toMatchObject({
+        dailyRemaining: 4,
+        globalBytesRemaining: 10 * 1024 ** 3,
+      });
+    } finally {
+      await chmod(harness.downloadsDirectory, 0o700);
+    }
+  });
 });
 
 async function createQuotaHarness(now: () => number): Promise<HttpHarness> {
@@ -302,10 +390,14 @@ function nextShanghaiReset(now: number): number {
   return (day + 1) * 24 * 60 * 60 * 1_000 - offset;
 }
 
-async function createPreviewToken(harness: HttpHarness, remoteAddress: string): Promise<string> {
+async function createPreviewToken(
+  harness: HttpHarness,
+  remoteAddress: string,
+  url = 'https://weibo.com/tv/show/1034:5054085358092320',
+): Promise<string> {
   const preview = await harness.app.inject({
     method: 'POST',
-    payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+    payload: { url },
     remoteAddress,
     url: '/api/previews',
   });
