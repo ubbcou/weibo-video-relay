@@ -2,7 +2,7 @@
 
 **What to build:** 对生产候选版本执行最终验收，证明从安全解析到文件下载、限流、恢复和清理的完整行为满足规格；使用公开微博链接验证真实上游兼容性，并留下可重复的发布与回滚检查表。
 
-**Blocked by:** 11 — 部署 `video.ifnet.top` 生产环境
+**Blocked by:** 11 — 部署 `wb.ifnet.top` 生产环境
 
 **Status:** ready-for-agent
 

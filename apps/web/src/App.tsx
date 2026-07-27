@@ -131,7 +131,7 @@ export function App() {
         </section>
 
         <footer>
-          <span>video.ifnet.top</span>
+          <span>wb.ifnet.top</span>
           <p>仅下载自己拥有权利或获授权保存的公开内容。</p>
         </footer>
       </main>

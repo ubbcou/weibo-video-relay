@@ -1,12 +1,12 @@
-# 11 — 部署 `video.ifnet.top` 生产环境
+# 11 — 部署 `wb.ifnet.top` 生产环境
 
-**What to build:** 将通过全部功能验收的服务以可重复方式部署到 `101.35.246.254`，访客可以通过 HTTPS 访问 `video.ifnet.top`，而 Redis、API、Worker 和内部文件位置无法绕过 Nginx 从公网访问；仓库在 GitHub 上持续验证构建与测试。
+**What to build:** 将通过全部功能验收的服务以可重复方式部署到 `101.35.246.254`，访客可以通过 HTTPS 访问 `wb.ifnet.top`，而 Redis、API、Worker 和内部文件位置无法绕过 Nginx 从公网访问；仓库在 GitHub 上持续验证构建与测试。
 
 **Blocked by:** 03 — 保护解析接口并缓存解析结果；05 — 完成任务交互、重试、取消与刷新恢复；06 — 执行下载任务与全局使用额度；07 — 限制单个下载任务的资源消耗；08 — 复用文件并管理 30 分钟生命周期；09 — 处理磁盘压力与服务降级；10 — 完成运行恢复与可观测性
 
 **Status:** ready-for-agent
 
-- [ ] `video.ifnet.top` 在 Cloudflare 中使用 DNS-only IPv4 A 记录解析到 `101.35.246.254`，视频流量不经过 Cloudflare CDN。
+- [ ] `wb.ifnet.top` 在 Cloudflare 中使用 DNS-only IPv4 A 记录解析到 `101.35.246.254`，视频流量不经过 Cloudflare CDN。
 - [ ] HTTPS 证书可自动签发和续期，HTTP 请求重定向到 HTTPS。
 - [ ] Nginx 提供前端、API 反向代理和受保护文件传输，内部下载位置无法直接访问。
 - [ ] 宿主机仅开放必要的 80、443 和受限来源 SSH，Redis、API 和 Worker 没有公网监听端口。

@@ -14,7 +14,7 @@
 
 服务仅支持 `weibo.com`、微博受信子域名和 `t.cn` 短链接，不接受 Cookie 或私密内容。系统通过 IP 分层限流、全局队列和每日生成量上限控制使用规模，通过逐跳重定向校验防止 SSRF，通过 Redis 保存短期任务、额度和缓存状态，通过本地磁盘保存临时文件。
 
-生产环境默认使用 `video.ifnet.top`，由 Cloudflare 管理 DNS，但采用 DNS-only A 记录直接指向 `101.35.246.254`。视频下载流量不经过 Cloudflare CDN。
+生产环境默认使用 `wb.ifnet.top`，由 Cloudflare 管理 DNS，但采用 DNS-only A 记录直接指向 `101.35.246.254`。视频下载流量不经过 Cloudflare CDN。
 
 ## User Stories
 
@@ -96,7 +96,7 @@
 - 第一版不使用关系型数据库、ORM或对象存储。
 - 浏览器本地保存当天最多五条任务的任务 ID、Token 和展示信息，支持刷新恢复；到期后删除 Token；不提供永久历史或跨设备同步。
 - 对外接口包含视频解析、创建下载任务、读取任务状态、取消任务、授权文件下载、存活检查和就绪检查。错误响应采用稳定错误码，并提供适合用户展示的中文信息。
-- 生产环境默认使用 `video.ifnet.top`，Cloudflare 仅管理 DNS，A 记录以 DNS-only 方式指向 `101.35.246.254`。只发布 IPv4 A 记录，以保持来源 IP 与下载凭证绑定行为一致。
+- 生产环境默认使用 `wb.ifnet.top`，Cloudflare 仅管理 DNS，A 记录以 DNS-only 方式指向 `101.35.246.254`。只发布 IPv4 A 记录，以保持来源 IP 与下载凭证绑定行为一致。
 - Nginx 负责 TLS、静态页面、API 反向代理和受保护文件传输。仅开放 80、443 和受限来源的 SSH；Redis、API 容器和 Worker 不直接暴露公网。
 - 部署采用单机 Docker Compose，包含 Nginx、API、Worker 和 Redis。下载 Worker 限制为约 1.5 CPU 和 1.5 GB 内存，其他容器保留足够系统余量。
 - 提供存活检查、依赖就绪检查、容器健康检查和结构化日志。不提供公网管理接口。
@@ -134,7 +134,7 @@
 - 目标服务器公网 IP 为 `101.35.246.254`，配置按 2 核 4 GB 单机设计。
 - 域名 `ifnet.top` 由 Cloudflare 管理。Cloudflare 官方说明，Free、Pro 和 Business 方案若通过 CDN 大量交付视频或大文件，可能受到限制；因此生产下载流量采用 DNS-only 直连源站，而不是橙云代理。
 - Cloudflare Free、Pro、Business 的单个可缓存文件上限为 512 MB，虽然与本项目 500 MB 上限接近，但这不是选择 DNS-only 的唯一理由；视频交付政策与代理链超时同样需要规避。
-- 生产域名默认假设为 `video.ifnet.top`，应设计为环境变量，以便部署时替换而不修改代码。
+- 生产域名默认假设为 `wb.ifnet.top`，应设计为环境变量，以便部署时替换而不修改代码。
 - GitHub 仓库尚未创建；初始化代码库后，应将 `.scratch/weibo-video-downloader/` 与工程文档一起纳入版本控制。
 - 页面应显示简短的合理使用说明：仅下载自己拥有权利或获授权保存的公开内容。
 - Cloudflare 参考：<https://developers.cloudflare.com/fundamentals/reference/policies-compliances/delivering-videos-with-cloudflare/>、<https://developers.cloudflare.com/cache/concepts/default-cache-behavior/>。
