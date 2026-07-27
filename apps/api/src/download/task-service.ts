@@ -1,10 +1,12 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { Queue, type Job } from 'bullmq';
 import type { Redis } from 'ioredis';
 
 import {
   DOWNLOAD_QUEUE_NAME,
+  DOWNLOAD_CANCEL_ACK_KEY_PREFIX,
   DOWNLOAD_CANCEL_KEY_PREFIX,
   DOWNLOAD_MAX_ATTEMPTS,
   type CreateDownloadTaskResponse,
@@ -38,7 +40,7 @@ export interface DownloadTaskService {
   close: () => Promise<void>;
   cancelTask: (
     input: TaskAuthorizationInput,
-  ) => Promise<DownloadTaskSnapshot | 'not-cancellable' | null>;
+  ) => Promise<DownloadTaskSnapshot | 'cancellation-pending' | 'not-cancellable' | null>;
   createTask: (input: {
     clientIp: string;
     now: number;
@@ -82,7 +84,7 @@ export function createBullDownloadTaskService(
       if (state !== 'waiting' && state !== 'delayed' && state !== 'active') {
         return 'not-cancellable';
       }
-      if (state === 'active' && progress.status !== 'downloading') {
+      if (state === 'active' && progress.status === 'merging') {
         return 'not-cancellable';
       }
 
@@ -95,6 +97,8 @@ export function createBullDownloadTaskService(
       );
       if (state !== 'active') {
         await job.remove().catch(() => undefined);
+      } else if (!(await waitForCancellationAck(redis, input.taskId))) {
+        return 'cancellation-pending';
       }
       return createCancelledSnapshot(job);
     },
@@ -140,8 +144,8 @@ export function createBullDownloadTaskService(
       }
 
       const state = await job.getState();
-      const attempt = getAttempt(job.attemptsMade, state);
       const maxAttempts = job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS;
+      const attempt = getAttempt(job.attemptsMade, maxAttempts);
       if (state === 'completed' && job.returnvalue) {
         if (job.returnvalue.expiresAt <= input.now) return null;
         return {
@@ -158,7 +162,7 @@ export function createBullDownloadTaskService(
       if (state === 'failed') {
         const processUnavailable = job.failedReason === 'DOWNLOAD_PROCESS_UNAVAILABLE';
         return {
-          attempt,
+          attempt: processUnavailable ? 1 : attempt,
           canCancel: false,
           error: processUnavailable
             ? {
@@ -183,13 +187,12 @@ export function createBullDownloadTaskService(
           taskId: input.taskId,
         };
       }
-      const waiting = await queue.getWaiting(0, -1);
-      const queueIndex = waiting.findIndex((waitingJob) => waitingJob.id === input.taskId);
+      const queuePosition = await getQueuePosition(queue, input.taskId, state);
       return {
         attempt,
         canCancel: true,
         maxAttempts,
-        queuePosition: Math.max(1, queueIndex + 1),
+        queuePosition,
         status: 'queued',
         taskId: input.taskId,
       };
@@ -199,6 +202,30 @@ export function createBullDownloadTaskService(
       await queue.waitUntilReady();
     },
   };
+}
+
+async function waitForCancellationAck(redis: Redis, taskId: string): Promise<boolean> {
+  const key = `${DOWNLOAD_CANCEL_ACK_KEY_PREFIX}${taskId}`;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if ((await redis.exists(key)) === 1) return true;
+    await delay(25);
+  }
+  return false;
+}
+
+async function getQueuePosition(
+  queue: Queue<DownloadJobData, DownloadJobResult, 'download'>,
+  taskId: string,
+  state: string,
+): Promise<number> {
+  const waiting = await queue.getWaiting(0, -1);
+  if (state === 'delayed') {
+    const delayed = await queue.getDelayed(0, -1);
+    const delayedIndex = delayed.findIndex((job) => job.id === taskId);
+    return waiting.length + Math.max(1, delayedIndex + 1);
+  }
+  const waitingIndex = waiting.findIndex((job) => job.id === taskId);
+  return Math.max(1, waitingIndex + 1);
 }
 
 interface CancellationRecord extends DownloadJobData {
@@ -245,18 +272,19 @@ function createCancelledSnapshot(job: {
   id?: string;
   opts: { attempts?: number };
 }): DownloadTaskSnapshot {
+  const maxAttempts = job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS;
   return {
-    attempt: Math.max(1, job.attemptsMade + 1),
+    attempt: getAttempt(job.attemptsMade, maxAttempts),
     canCancel: false,
     error: { code: 'TASK_CANCELLED', message: '任务已取消。' },
-    maxAttempts: job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS,
+    maxAttempts,
     status: 'cancelled',
     taskId: job.data.taskId,
   };
 }
 
-function getAttempt(attemptsMade: number, state: string): number {
-  return Math.max(1, attemptsMade + (state === 'failed' ? 0 : 1));
+function getAttempt(attemptsMade: number, maxAttempts: number): number {
+  return Math.min(maxAttempts, Math.max(1, attemptsMade + 1));
 }
 
 export function hashTaskToken(token: string): string {

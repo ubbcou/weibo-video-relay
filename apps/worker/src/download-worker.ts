@@ -7,6 +7,7 @@ import type { Redis } from 'ioredis';
 
 import {
   DOWNLOAD_CANCEL_KEY_PREFIX,
+  DOWNLOAD_CANCEL_ACK_KEY_PREFIX,
   type DownloadJobData,
   type DownloadJobProgress,
   type DownloadJobResult,
@@ -37,6 +38,12 @@ export async function createDownloadWorker(options: DownloadWorkerOptions): Prom
   );
   worker.on('error', (error) => {
     console.error('download worker error', safeErrorMessage(error));
+  });
+  worker.on('failed', (job, error) => {
+    if (!job || error.message !== 'TASK_CANCELLED') return;
+    void options.redis
+      .set(`${DOWNLOAD_CANCEL_ACK_KEY_PREFIX}${job.data.taskId}`, '1', 'EX', 60)
+      .catch(() => undefined);
   });
   await worker.waitUntilReady();
 

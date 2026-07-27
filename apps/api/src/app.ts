@@ -258,6 +258,14 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
         error: { code: 'TASK_NOT_CANCELLABLE', message: '当前任务状态不允许取消。' },
       });
     }
+    if (result === 'cancellation-pending') {
+      return reply.code(503).send({
+        error: {
+          code: 'TASK_CANCELLATION_PENDING',
+          message: '取消请求已提交，正在等待清理，请稍后查看任务状态。',
+        },
+      });
+    }
     return reply.code(200).send(result);
   });
 

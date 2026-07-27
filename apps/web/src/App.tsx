@@ -394,7 +394,10 @@ function TrackedTask({ onForget, record }: { onForget: () => void; record: Store
     if (terminal) return;
     const abortController = new AbortController();
     const baseDelay = isVisible ? VISIBLE_POLL_MS : HIDDEN_POLL_MS;
-    const pollDelay = task ? Math.min(baseDelay * 2 ** consecutiveFailures, MAX_POLL_MS) : 0;
+    const pollDelay =
+      !task && consecutiveFailures === 0
+        ? 0
+        : Math.min(baseDelay * 2 ** consecutiveFailures, MAX_POLL_MS);
     const timer = window.setTimeout(async () => {
       try {
         const response = await fetch(`/api/tasks/${record.taskId}`, {
@@ -544,6 +547,13 @@ function readStoredTasks(): StoredTask[] {
     return parsed
       .filter(isStoredTask)
       .filter((task) => shanghaiDay(task.createdAt) === today)
+      .map(({ createdAt, taskId, taskToken, title, videoId }) => ({
+        createdAt,
+        taskId,
+        taskToken,
+        title,
+        videoId,
+      }))
       .sort((left, right) => right.createdAt - left.createdAt)
       .slice(0, MAX_LOCAL_TASKS);
   } catch {

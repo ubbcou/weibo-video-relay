@@ -294,7 +294,12 @@ describe('protected MP4 download', () => {
       });
 
       const retrying = await waitForAttempt(harness, first, '203.0.113.44', 2);
-      expect(retrying.json()).toMatchObject({ attempt: 2, maxAttempts: 3 });
+      expect(retrying.json()).toMatchObject({
+        attempt: 2,
+        maxAttempts: 3,
+        queuePosition: 1,
+        status: 'queued',
+      });
 
       const progressing = await waitForProgress(harness, first, '203.0.113.44', 50);
       expect(progressing.json()).toMatchObject({
@@ -350,7 +355,7 @@ describe('protected MP4 download', () => {
     const activeCancellation = await cancelTask(harness, active, '203.0.113.45');
     expect(activeCancellation.statusCode).toBe(200);
     expect(activeCancellation.json().status).toBe('cancelled');
-    await waitForPathAbsent(join(harness.downloadsDirectory, active.taskId));
+    await expect(access(join(harness.downloadsDirectory, active.taskId))).rejects.toThrow();
     await new Promise((resolve) => setTimeout(resolve, 1_000));
     await expect(access(descendantMarker)).rejects.toThrow();
     await rm(descendantMarker, { force: true });
@@ -454,12 +459,13 @@ async function waitForStatus(
   remoteAddress: string,
   status: string,
 ) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const response = await getTask(harness, task, remoteAddress);
-    if (response.statusCode === 200 && response.json().status === status) return response;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting for task ${task.taskId} to reach ${status}`);
+  return waitForTask(
+    harness,
+    task,
+    remoteAddress,
+    `to reach ${status}`,
+    (response) => response.statusCode === 200 && response.json().status === status,
+  );
 }
 
 async function waitForTerminalStatus(
@@ -467,14 +473,9 @@ async function waitForTerminalStatus(
   task: CreatedTask,
   remoteAddress: string,
 ) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const response = await getTask(harness, task, remoteAddress);
-    if (response.statusCode === 200 && ['completed', 'failed'].includes(response.json().status)) {
-      return response;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting for task ${task.taskId} to finish`);
+  return waitForTask(harness, task, remoteAddress, 'to finish', (response) => {
+    return response.statusCode === 200 && ['completed', 'failed'].includes(response.json().status);
+  });
 }
 
 async function waitForAttempt(
@@ -483,12 +484,16 @@ async function waitForAttempt(
   remoteAddress: string,
   attemptNumber: number,
 ) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const response = await getTask(harness, task, remoteAddress);
-    if (response.statusCode === 200 && response.json().attempt === attemptNumber) return response;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting for task ${task.taskId} attempt ${attemptNumber}`);
+  return waitForTask(
+    harness,
+    task,
+    remoteAddress,
+    `to reach attempt ${attemptNumber}`,
+    (response) =>
+      response.statusCode === 200 &&
+      response.json().status === 'queued' &&
+      response.json().attempt === attemptNumber,
+  );
 }
 
 async function waitForProgress(
@@ -497,28 +502,29 @@ async function waitForProgress(
   remoteAddress: string,
   progressPercent: number,
 ) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const response = await getTask(harness, task, remoteAddress);
-    if (
+  return waitForTask(
+    harness,
+    task,
+    remoteAddress,
+    `to reach progress ${progressPercent}`,
+    (response) =>
       response.statusCode === 200 &&
       response.json().status === 'downloading' &&
-      response.json().progressPercent === progressPercent
-    ) {
-      return response;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting for task ${task.taskId} progress ${progressPercent}`);
+      response.json().progressPercent === progressPercent,
+  );
 }
 
-async function waitForPathAbsent(path: string): Promise<void> {
+async function waitForTask(
+  harness: HttpHarness,
+  task: CreatedTask,
+  remoteAddress: string,
+  expectation: string,
+  matches: (response: Awaited<ReturnType<typeof getTask>>) => boolean,
+) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    try {
-      await access(path);
-    } catch {
-      return;
-    }
+    const response = await getTask(harness, task, remoteAddress);
+    if (matches(response)) return response;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  throw new Error(`Timed out waiting for ${path} to be removed`);
+  throw new Error(`Timed out waiting for task ${task.taskId} ${expectation}`);
 }

@@ -77,6 +77,7 @@ export type DownloadErrorCode =
   | 'DOWNLOAD_QUEUE_UNAVAILABLE'
   | 'TASK_UNAUTHORIZED'
   | 'TASK_NOT_CANCELLABLE'
+  | 'TASK_CANCELLATION_PENDING'
   | 'DOWNLOAD_FAILED'
   | 'DOWNLOAD_PROCESS_UNAVAILABLE'
   | 'TASK_CANCELLED';
@@ -138,6 +139,7 @@ export type DownloadTaskResponse =
 
 export const DOWNLOAD_QUEUE_NAME = 'video-downloads';
 export const DOWNLOAD_CANCEL_KEY_PREFIX = 'download:cancelled:';
+export const DOWNLOAD_CANCEL_ACK_KEY_PREFIX = 'download:cancelled:ack:';
 export const DOWNLOAD_MAX_ATTEMPTS = 3;
 
 export interface DownloadJobData {

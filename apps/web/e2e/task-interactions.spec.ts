@@ -103,10 +103,57 @@ test('刷新页面后恢复本机当天任务且本地记录不含原始查询�
   expect(saved).not.toContain('https://weibo.com');
   expect(saved).not.toContain('preview-token');
 
+  await page.evaluate(() => {
+    const key = 'ifnet:weibo-download-tasks:v1';
+    const tasks = JSON.parse(window.localStorage.getItem(key) ?? '[]') as Array<
+      Record<string, unknown>
+    >;
+    window.localStorage.setItem(
+      key,
+      JSON.stringify(tasks.map((task) => ({ ...task, rawUrl: 'https://weibo.com/?secret=1' }))),
+    );
+  });
+
   await page.reload();
   await expect(page.getByRole('heading', { name: '本机今日任务' })).toBeVisible();
   await expect(page.getByRole('heading', { name: preview.title })).toBeVisible();
   await expect(page.getByText('队列第 1 位')).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => window.localStorage.getItem('ifnet:weibo-download-tasks:v1')))
+    .not.toContain('rawUrl');
+});
+
+test('首次状态请求失败后也会指数退避而不是立即重试', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.localStorage.setItem(
+      'ifnet:weibo-download-tasks:v1',
+      JSON.stringify([
+        {
+          createdAt: Date.now(),
+          taskId: 'backoff-task',
+          taskToken: 'backoff-token',
+          title: '退避测试视频',
+          videoId: 'backoff-video',
+        },
+      ]),
+    );
+  });
+  const requestTimes: number[] = [];
+  await page.route('**/api/tasks/backoff-task', async (route) => {
+    requestTimes.push(Date.now());
+    if (requestTimes.length === 1) {
+      await route.fulfill({
+        json: { error: { code: 'DOWNLOAD_QUEUE_UNAVAILABLE', message: '暂时不可用' } },
+        status: 503,
+      });
+      return;
+    }
+    await route.fulfill({ json: task('queued', { queuePosition: 1 }, 'backoff-task') });
+  });
+
+  await page.goto('/');
+  await expect.poll(() => requestTimes.length, { timeout: 6_000 }).toBe(2);
+  expect(requestTimes[1]! - requestTimes[0]!).toBeGreaterThanOrEqual(3_500);
 });
 
 async function routePreviewAndCreation(page: Page, taskId: string): Promise<void> {
