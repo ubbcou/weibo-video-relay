@@ -160,19 +160,18 @@ async function waitForCompletion(
   origin: string,
   task: { taskId: string; taskToken: string },
 ): Promise<string> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  const cookie = await pollUntilCompleted(async () => {
     const response = await fetch(`${origin}/api/tasks/${task.taskId}`, {
       headers: { authorization: `Bearer ${task.taskToken}` },
     });
     const body = (await response.json()) as { status?: string };
     if (response.ok && body.status === 'completed') {
-      const cookie = response.headers.get('set-cookie')?.split(';', 1)[0];
-      if (!cookie) throw new Error('Completed task did not set its download cookie');
-      return cookie;
+      return { completed: true, value: response.headers.get('set-cookie')?.split(';', 1)[0] };
     }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting for task ${task.taskId}`);
+    return { completed: false };
+  });
+  if (!cookie) throw new Error('Completed task did not set its download cookie');
+  return cookie;
 }
 
 async function waitForInjectedCompletion(
@@ -180,17 +179,28 @@ async function waitForInjectedCompletion(
   task: { taskId: string; taskToken: string },
   remoteAddress: string,
 ): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  await pollUntilCompleted(async () => {
     const response = await harness.app.inject({
       headers: { authorization: `Bearer ${task.taskToken}` },
       method: 'GET',
       remoteAddress,
       url: `/api/tasks/${task.taskId}`,
     });
-    if (response.statusCode === 200 && response.json().status === 'completed') return;
+    return {
+      completed: response.statusCode === 200 && response.json().status === 'completed',
+    };
+  });
+}
+
+async function pollUntilCompleted<T>(
+  check: () => Promise<{ completed: boolean; value?: T }>,
+): Promise<T | undefined> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const result = await check();
+    if (result.completed) return result.value;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  throw new Error(`Timed out waiting for task ${task.taskId}`);
+  throw new Error('Timed out waiting for task completion');
 }
 
 async function stopContainer(name: string): Promise<void> {

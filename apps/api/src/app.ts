@@ -217,11 +217,7 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
       return sendDownloadUnavailable(reply);
     }
     const taskToken = readBearerToken(request.headers.authorization);
-    if (!taskToken) {
-      return reply.code(401).send({
-        error: { code: 'TASK_UNAUTHORIZED', message: '任务授权无效或已过期。' },
-      });
-    }
+    if (!taskToken) return sendTaskUnauthorized(reply);
 
     const task = await dependencies.downloadTasks.getTask({
       clientIp: request.ip,
@@ -229,11 +225,7 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
       taskId: request.params.taskId,
       taskToken,
     });
-    if (!task) {
-      return reply.code(401).send({
-        error: { code: 'TASK_UNAUTHORIZED', message: '任务授权无效或已过期。' },
-      });
-    }
+    if (!task) return sendTaskUnauthorized(reply);
     if (task.status === 'completed') {
       const maxAge = Math.max(
         0,

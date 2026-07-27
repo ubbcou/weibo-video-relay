@@ -5,6 +5,7 @@ import type { Redis } from 'ioredis';
 
 import {
   DOWNLOAD_QUEUE_NAME,
+  type CreateDownloadTaskResponse,
   type DownloadJobData,
   type DownloadJobProgress,
   type DownloadJobResult,
@@ -13,11 +14,7 @@ import {
 
 import type { PreviewTokenPayload } from '../preview/preview-token.js';
 
-export interface CreatedDownloadTask {
-  status: 'queued';
-  taskId: string;
-  taskToken: string;
-}
+export type CreatedDownloadTask = CreateDownloadTaskResponse;
 
 export type DownloadTaskSnapshot = DownloadTaskResponse;
 
