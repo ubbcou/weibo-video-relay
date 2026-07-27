@@ -229,7 +229,7 @@ export function App() {
                 </Button>
               </div>
               <p className="form-hint">仅支持无需登录即可访问的公开微博视频。</p>
-              {quota ? <PreviewQuotaStatus quota={quota} /> : null}
+              {quota ? <PreviewQuotaStatus quota={quota} showResetTime={!downloadQuota} /> : null}
               {downloadQuota ? <DownloadQuotaStatus quota={downloadQuota} /> : null}
             </form>
 
@@ -302,28 +302,42 @@ export function App() {
   );
 }
 
-function PreviewQuotaStatus({ quota }: { quota: PreviewQuota }) {
+function PreviewQuotaStatus({
+  quota,
+  showResetTime,
+}: {
+  quota: PreviewQuota;
+  showResetTime: boolean;
+}) {
   return (
     <div className="quota-status" aria-live="polite">
-      <span>今日剩余 {quota.dailyRemaining} 次</span>
-      <span>本分钟剩余 {quota.minuteRemaining} 次</span>
-      <span>{formatResetTime(quota.resetsAt)} 重置</span>
+      <strong>解析次数</strong>
+      <span>今天还可用 {quota.dailyRemaining} 次</span>
+      <span>本分钟还可用 {quota.minuteRemaining} 次</span>
+      {showResetTime ? <span>下次恢复 {formatResetTime(quota.resetsAt)}</span> : null}
     </div>
   );
 }
 
 function DownloadQuotaStatus({ quota }: { quota: DownloadQuota }) {
-  const unavailable = quota.globalQueueRemaining === 0 || quota.globalBytesRemaining === 0;
+  const unavailable =
+    quota.dailyRemaining === 0 ||
+    quota.globalQueueRemaining === 0 ||
+    quota.globalBytesRemaining === 0;
   return (
     <div
       className={`download-quota-status${unavailable ? ' is-unavailable' : ''}`}
       aria-live="polite"
     >
-      <strong>下载额度</strong>
-      <span>今日个人剩余 {quota.dailyRemaining} 次</span>
-      <span>全局队列可用 {quota.globalQueueRemaining} 位</span>
-      <span>今日全局生成余量 {formatBytes(quota.globalBytesRemaining)}</span>
-      <span>{formatResetTime(quota.resetsAt)} 重置</span>
+      <div className="download-quota-heading">
+        <strong>生成下载文件</strong>
+        <span>下次恢复 {formatResetTime(quota.resetsAt)}</span>
+      </div>
+      <p>
+        今天还可生成 <strong>{quota.dailyRemaining} 次</strong>
+      </p>
+      <span>当前还可排队 {quota.globalQueueRemaining} 个任务</span>
+      <span>今天全站还可生成 {formatQuotaBytes(quota.globalBytesRemaining)}</span>
     </div>
   );
 }
@@ -811,4 +825,9 @@ function formatBytes(bytes: number | null): string {
   if (bytes < 1_024) return `${bytes} B`;
   if (bytes < 1_024 * 1_024) return `${(bytes / 1_024).toFixed(1)} KB`;
   return `${(bytes / 1_024 / 1_024).toFixed(bytes >= 100 * 1_024 * 1_024 ? 0 : 1)} MB`;
+}
+
+function formatQuotaBytes(bytes: number): string {
+  if (bytes < 1_024 ** 3) return formatBytes(bytes);
+  return `${Number((bytes / 1_024 ** 3).toFixed(1))} GB`;
 }

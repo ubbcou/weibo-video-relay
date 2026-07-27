@@ -23,14 +23,37 @@ const preview = {
   videoId: '5054085358092320',
 };
 
-test('页面展示个人剩余次数、全局队列容量、生成余量和重置时间', async ({ page }) => {
+test('页面用用户可理解的文案展示解析与下载可用情况', async ({ page }) => {
   await routeQuotaAndPreview(page);
   await page.goto('/');
 
-  await expect(page.getByText('今日个人剩余 5 次')).toBeVisible();
-  await expect(page.getByText('全局队列可用 47 位')).toBeVisible();
-  await expect(page.getByText('今日全局生成余量 9216 MB')).toBeVisible();
-  await expect(page.getByText('07/28 00:00 重置')).toBeVisible();
+  await expect(page.getByText('生成下载文件')).toBeVisible();
+  await expect(page.getByText('今天还可生成 5 次')).toBeVisible();
+  await expect(page.getByText('当前还可排队 47 个任务')).toBeVisible();
+  await expect(page.getByText('今天全站还可生成 9 GB')).toBeVisible();
+  await expect(page.getByText('下次恢复 07/28 00:00')).toHaveCount(1);
+
+  await page.getByLabel('微博视频链接').fill('https://weibo.com/tv/show/1034:test');
+  await page.getByRole('button', { name: '安全解析' }).click();
+
+  await expect(page.getByText('解析次数')).toBeVisible();
+  await expect(page.getByText('今天还可用 19 次')).toBeVisible();
+  await expect(page.getByText('本分钟还可用 9 次')).toBeVisible();
+});
+
+test('下载额度暂不可用时仍展示解析额度的具体重置时间', async ({ page }) => {
+  await page.route('**/api/tasks/quota', async (route) => {
+    await route.fulfill({ status: 503 });
+  });
+  await page.route('**/api/previews', async (route) => {
+    await route.fulfill({ json: preview });
+  });
+
+  await page.goto('/');
+  await page.getByLabel('微博视频链接').fill('https://weibo.com/tv/show/1034:test');
+  await page.getByRole('button', { name: '安全解析' }).click();
+
+  await expect(page.getByText('下次恢复 07/28 00:00')).toBeVisible();
 });
 
 test('全局生成余量不足时仍允许提交可能命中缓存的任务', async ({ page }) => {
@@ -92,7 +115,7 @@ test('任务进入终态后会刷新下载额度', async ({ page }) => {
   await page.goto('/');
 
   await expect(page.getByText('MP4 已生成')).toBeVisible();
-  await expect(page.getByText('全局队列可用 47 位')).toBeVisible();
+  await expect(page.getByText('当前还可排队 47 个任务')).toBeVisible();
   expect(quotaRequests).toBeGreaterThanOrEqual(2);
 });
 
@@ -136,11 +159,11 @@ for (const scenario of [
 
     await expect(page.getByText(scenario.message, { exact: false })).toBeVisible();
     if (scenario.code === 'TASK_DAILY_LIMIT') {
-      await expect(page.getByText('今日个人剩余 0 次')).toBeVisible();
+      await expect(page.getByText('今天还可生成 0 次')).toBeVisible();
     } else if (scenario.code === 'DOWNLOAD_QUEUE_FULL') {
-      await expect(page.getByText('全局队列可用 0 位')).toBeVisible();
+      await expect(page.getByText('当前还可排队 0 个任务')).toBeVisible();
     } else {
-      await expect(page.getByText('今日全局生成余量 0 B')).toBeVisible();
+      await expect(page.getByText('今天全站还可生成 0 B')).toBeVisible();
     }
   });
 }

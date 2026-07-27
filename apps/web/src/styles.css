@@ -168,26 +168,25 @@ h1 span {
 .quota-status {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 16px;
+  align-items: baseline;
+  gap: 6px 16px;
   margin-top: 14px;
   color: #39505a;
-  font:
-    600 11px/1.5 'SFMono-Regular',
-    Consolas,
-    monospace;
+  font-size: 11px;
+  line-height: 1.5;
 }
 
-.quota-status span:last-child {
-  color: #687b82;
-  font-weight: 400;
+.quota-status strong {
+  color: #10232b;
+  font-size: 12px;
 }
 
 .download-quota-status {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px 14px;
+  gap: 7px 14px;
   margin-top: 12px;
-  padding: 11px 12px;
+  padding: 12px 13px;
   border: 1px solid rgba(74, 112, 128, 0.28);
   color: #39505a;
   background: rgba(248, 250, 246, 0.55);
@@ -195,13 +194,34 @@ h1 span {
   line-height: 1.5;
 }
 
-.download-quota-status strong {
+.download-quota-heading {
+  display: flex;
   grid-column: 1 / -1;
-  color: #10232b;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
 }
 
-.download-quota-status span:last-child {
+.download-quota-heading strong {
+  grid-column: 1 / -1;
+  color: #10232b;
+  font-size: 12px;
+}
+
+.download-quota-heading span {
   color: #687b82;
+}
+
+.download-quota-status p {
+  grid-column: 1 / -1;
+  margin: 2px 0 1px;
+  color: #10232b;
+  font-size: 13px;
+}
+
+.download-quota-status p strong {
+  color: #d9512c;
+  font-size: 15px;
 }
 
 .download-quota-status.is-unavailable {
@@ -573,7 +593,8 @@ footer p {
     grid-template-columns: 1fr;
   }
 
-  .download-quota-status strong {
+  .download-quota-heading,
+  .download-quota-status p {
     grid-column: auto;
   }
   .page-shell {
