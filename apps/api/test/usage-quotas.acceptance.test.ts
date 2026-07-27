@@ -432,7 +432,7 @@ describe('download usage quotas', () => {
       expect(reused.statusCode).toBe(201);
       await new Promise((resolve) => setTimeout(resolve, 150));
       const failed = await waitForTaskStatusResponse(harness, reused.json(), reusedIp, 'failed');
-      expect(failed.json()).toMatchObject({ error: { code: 'DOWNLOAD_FAILED' } });
+      expect(failed.json()).toMatchObject({ error: { code: 'DOWNLOAD_UPSTREAM_FAILURE' } });
       expect((await getQuota(harness, reusedIp)).dailyRemaining).toBe(4);
     } finally {
       redis.disconnect();

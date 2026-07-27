@@ -185,7 +185,7 @@ describe('protected MP4 download', () => {
     await waitForStatus(harness, second, '203.0.113.41', 'completed');
   });
 
-  it('returns a stable safe error when an external media process fails', async () => {
+  it('returns a stable safe upstream error when an external media process fails', async () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
     const harness = await createHttpHarness({
       externalServices: createSuccessfulExternalServices(),
@@ -208,7 +208,10 @@ describe('protected MP4 download', () => {
     expect(failed.json()).toEqual({
       attempt: 3,
       canCancel: false,
-      error: { code: 'DOWNLOAD_FAILED', message: '视频生成失败，请稍后重新创建任务。' },
+      error: {
+        code: 'DOWNLOAD_UPSTREAM_FAILURE',
+        message: '上游视频下载失败，请稍后重新创建任务。',
+      },
       maxAttempts: 3,
       status: 'failed',
       taskId: task.taskId,

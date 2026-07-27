@@ -89,8 +89,11 @@ export type DownloadErrorCode =
   | 'TASK_IP_QUEUE_LIMIT'
   | 'DOWNLOAD_QUEUE_FULL'
   | 'DOWNLOAD_GLOBAL_BYTES_LIMIT'
-  | 'DOWNLOAD_FAILED'
+  | 'DOWNLOAD_FILE_TOO_LARGE'
   | 'DOWNLOAD_PROCESS_UNAVAILABLE'
+  | 'DOWNLOAD_SERVER_ERROR'
+  | 'DOWNLOAD_TIMEOUT'
+  | 'DOWNLOAD_UPSTREAM_FAILURE'
   | 'TASK_CANCELLED';
 
 export interface DownloadApiErrorResponse {
@@ -134,7 +137,12 @@ export type DownloadTaskResponse =
       attempt: number;
       canCancel: false;
       error: {
-        code: 'DOWNLOAD_FAILED' | 'DOWNLOAD_PROCESS_UNAVAILABLE';
+        code:
+          | 'DOWNLOAD_FILE_TOO_LARGE'
+          | 'DOWNLOAD_PROCESS_UNAVAILABLE'
+          | 'DOWNLOAD_SERVER_ERROR'
+          | 'DOWNLOAD_TIMEOUT'
+          | 'DOWNLOAD_UPSTREAM_FAILURE';
         message: string;
       };
       maxAttempts: number;
@@ -154,6 +162,7 @@ export const DOWNLOAD_QUEUE_NAME = 'video-downloads';
 export const DOWNLOAD_CANCEL_KEY_PREFIX = 'download:cancelled:';
 export const DOWNLOAD_CANCEL_ACK_KEY_PREFIX = 'download:cancelled:ack:';
 export const DOWNLOAD_MAX_ATTEMPTS = 3;
+export const DOWNLOAD_MAX_FILE_BYTES = 500 * 1024 * 1024;
 
 export interface DownloadJobData {
   clientIp: string;

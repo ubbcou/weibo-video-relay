@@ -73,7 +73,10 @@ test('同一任务的自动重试会展示当前尝试，最终失败显示安�
     {
       attempt: 3,
       canCancel: false,
-      error: { code: 'DOWNLOAD_FAILED', message: '视频生成失败，请稍后重新创建任务。' },
+      error: {
+        code: 'DOWNLOAD_UPSTREAM_FAILURE',
+        message: '上游视频下载失败，请稍后重新创建任务。',
+      },
       maxAttempts: 3,
       status: 'failed',
       taskId: 'retry-task',
@@ -85,8 +88,8 @@ test('同一任务的自动重试会展示当前尝试，最终失败显示安�
 
   await createTaskFromPage(page);
   await expect(page.getByText('第 2/3 次尝试')).toBeVisible();
-  await expect(page.getByText('错误码：DOWNLOAD_FAILED')).toBeVisible({ timeout: 5_000 });
-  await expect(page.getByText('视频生成失败，请稍后重新创建任务。')).toBeVisible();
+  await expect(page.getByText('错误码：DOWNLOAD_UPSTREAM_FAILURE')).toBeVisible({ timeout: 5_000 });
+  await expect(page.getByText('上游视频下载失败，请稍后重新创建任务。')).toBeVisible();
 });
 
 test('刷新页面后恢复本机当天任务且本地记录不含原始查询参数', async ({ page }) => {

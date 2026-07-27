@@ -244,16 +244,11 @@ export function createBullDownloadTaskService(
         };
       }
       if (state === 'failed') {
-        const processUnavailable = job.failedReason === 'DOWNLOAD_PROCESS_UNAVAILABLE';
+        const failure = downloadFailure(job.failedReason);
         return {
-          attempt: processUnavailable ? 1 : attempt,
+          attempt,
           canCancel: false,
-          error: processUnavailable
-            ? {
-                code: 'DOWNLOAD_PROCESS_UNAVAILABLE',
-                message: '下载服务暂时无法启动，请稍后重试。',
-              }
-            : { code: 'DOWNLOAD_FAILED', message: '视频生成失败，请稍后重新创建任务。' },
+          error: failure,
           maxAttempts,
           status: 'failed',
           taskId: input.taskId,
@@ -291,6 +286,38 @@ export function createBullDownloadTaskService(
       reconciliationTimer.unref();
     },
   };
+}
+
+function downloadFailure(
+  reason: string,
+): Extract<DownloadTaskSnapshot, { status: 'failed' }>['error'] {
+  switch (reason) {
+    case 'DOWNLOAD_FILE_TOO_LARGE':
+      return {
+        code: 'DOWNLOAD_FILE_TOO_LARGE',
+        message: '视频文件超过 500 MB，任务已终止。',
+      };
+    case 'DOWNLOAD_PROCESS_UNAVAILABLE':
+      return {
+        code: 'DOWNLOAD_PROCESS_UNAVAILABLE',
+        message: '下载服务暂时无法启动，请稍后重试。',
+      };
+    case 'DOWNLOAD_SERVER_ERROR':
+      return {
+        code: 'DOWNLOAD_SERVER_ERROR',
+        message: '服务器处理文件失败，请稍后重新创建任务。',
+      };
+    case 'DOWNLOAD_TIMEOUT':
+      return {
+        code: 'DOWNLOAD_TIMEOUT',
+        message: '下载任务运行超时，已终止。',
+      };
+    default:
+      return {
+        code: 'DOWNLOAD_UPSTREAM_FAILURE',
+        message: '上游视频下载失败，请稍后重新创建任务。',
+      };
+  }
 }
 
 async function waitForCancellationAck(redis: Redis, taskId: string): Promise<boolean> {

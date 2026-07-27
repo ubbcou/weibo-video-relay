@@ -37,6 +37,7 @@ export interface HttpHarness {
   downloadsDirectory: string;
   externalServices: ExternalServices;
   redisUrl: string;
+  readWorkerStderr: () => string;
   restartWorker: () => Promise<void>;
   workerPid: number;
 }
@@ -64,8 +65,9 @@ function startWorker(
   heartbeatKey: string,
   downloadsDirectory: string,
   workerEnvironment: Readonly<Record<string, string>> = {},
+  onStderr?: (chunk: string) => void,
 ): ChildProcess {
-  return spawn(process.execPath, [join(repositoryRoot, 'apps/worker/dist/index.js')], {
+  const worker = spawn(process.execPath, [join(repositoryRoot, 'apps/worker/dist/index.js')], {
     cwd: repositoryRoot,
     env: {
       ...process.env,
@@ -76,8 +78,11 @@ function startWorker(
       WORKER_HEARTBEAT_TTL_MS: '5000',
       ...workerEnvironment,
     },
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'pipe'],
   });
+  worker.stderr?.setEncoding('utf8');
+  worker.stderr?.on('data', (chunk: string) => onStderr?.(chunk));
+  return worker;
 }
 
 async function waitForWorker(
@@ -124,6 +129,7 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
   let app: FastifyInstance | undefined;
   let redis: Redis | undefined;
   let worker: ChildProcess | undefined;
+  let workerStderr = '';
   let closed = false;
   let closing: Promise<void> | undefined;
   const additionalApps: FastifyInstance[] = [];
@@ -210,7 +216,15 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
       return additionalApp;
     };
 
-    worker = startWorker(redisUrl, heartbeatKey, downloadsDirectory, options.workerEnvironment);
+    worker = startWorker(
+      redisUrl,
+      heartbeatKey,
+      downloadsDirectory,
+      options.workerEnvironment,
+      (chunk) => {
+        workerStderr += chunk;
+      },
+    );
     await waitForWorker(redis, heartbeatKey, worker);
 
     app = buildApp({
@@ -244,7 +258,15 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
     const restartWorker = async (): Promise<void> => {
       await stopWorker(worker);
       await redis!.del(heartbeatKey);
-      worker = startWorker(redisUrl, heartbeatKey, downloadsDirectory, options.workerEnvironment);
+      worker = startWorker(
+        redisUrl,
+        heartbeatKey,
+        downloadsDirectory,
+        options.workerEnvironment,
+        (chunk) => {
+          workerStderr += chunk;
+        },
+      );
       await waitForWorker(redis!, heartbeatKey, worker);
     };
 
@@ -255,6 +277,7 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
       createApi,
       downloadsDirectory,
       externalServices: options.externalServices,
+      readWorkerStderr: () => workerStderr,
       redisUrl,
       restartWorker,
       workerPid: worker.pid,

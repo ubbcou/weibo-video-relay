@@ -64,6 +64,7 @@ services:
       REDIS_URL: redis://redis:6379
       DOWNLOAD_DIR: /data/downloads
       WORKER_HEARTBEAT_KEY: worker:heartbeat
+      WORKER_TASK_TIMEOUT_MS: 900000
     volumes:
       - downloads:/data/downloads
     depends_on:

@@ -17,6 +17,7 @@ const ffmpegPath = process.env.FFMPEG_PATH ?? 'ffmpeg';
 const lockDurationMs = optionalNumber('WORKER_LOCK_DURATION_MS');
 const maxStalledCount = optionalNumber('WORKER_MAX_STALLED_COUNT');
 const stalledIntervalMs = optionalNumber('WORKER_STALLED_INTERVAL_MS');
+const taskTimeoutMs = optionalPositiveNumber('WORKER_TASK_TIMEOUT_MS');
 
 const redis = new Redis(redisUrl, {
   connectTimeout: 2_000,
@@ -40,6 +41,7 @@ const downloadWorker = await createDownloadWorker({
   queueName: DOWNLOAD_QUEUE_NAME,
   redis,
   stalledIntervalMs,
+  taskTimeoutMs,
   ytDlpPath,
 });
 const heartbeatTimer = setInterval(() => {
@@ -64,4 +66,9 @@ console.log('worker heartbeat started');
 function optionalNumber(name: string): number | undefined {
   const value = process.env[name];
   return value === undefined ? undefined : Number(value);
+}
+
+function optionalPositiveNumber(name: string): number | undefined {
+  const value = optionalNumber(name);
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
 }

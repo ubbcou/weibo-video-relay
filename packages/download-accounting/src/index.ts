@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import type { DownloadQuota } from '@ifnet/contracts';
+import { DOWNLOAD_MAX_FILE_BYTES, type DownloadQuota } from '@ifnet/contracts';
 
 export type { DownloadQuota } from '@ifnet/contracts';
 
@@ -8,7 +8,7 @@ export const DOWNLOAD_DAILY_LIMIT = 5;
 export const DOWNLOAD_MINUTE_LIMIT = 5;
 export const DOWNLOAD_GLOBAL_QUEUE_LIMIT = 50;
 export const DOWNLOAD_GLOBAL_DAILY_BYTES_LIMIT = 10 * 1024 * 1024 * 1024;
-export const DOWNLOAD_UNKNOWN_SIZE_RESERVATION = 500 * 1024 * 1024;
+export const DOWNLOAD_UNKNOWN_SIZE_RESERVATION = DOWNLOAD_MAX_FILE_BYTES;
 export const DOWNLOAD_QUEUE_RETRY_SECONDS = 2;
 export const DOWNLOAD_ADMISSION_LEASE_MS = 30_000;
 

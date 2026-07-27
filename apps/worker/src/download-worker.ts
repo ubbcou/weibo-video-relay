@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdir, rm, stat } from 'node:fs/promises';
+import { mkdir, readdir, rm, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 import { Queue, UnrecoverableError, Worker, type Job } from 'bullmq';
@@ -8,6 +8,7 @@ import type { Redis } from 'ioredis';
 import {
   DOWNLOAD_CANCEL_KEY_PREFIX,
   DOWNLOAD_CANCEL_ACK_KEY_PREFIX,
+  DOWNLOAD_MAX_FILE_BYTES,
   type DownloadJobData,
   type DownloadJobProgress,
   type DownloadJobResult,
@@ -18,6 +19,8 @@ import {
 } from '@ifnet/download-accounting';
 
 const FILE_RETENTION_MS = 30 * 60 * 1_000;
+const DEFAULT_TASK_TIMEOUT_MS = 15 * 60 * 1_000;
+const RESOURCE_CHECK_INTERVAL_MS = 50;
 const TASK_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export interface DownloadWorkerOptions {
@@ -29,6 +32,7 @@ export interface DownloadWorkerOptions {
   queueName: string;
   redis: Redis;
   stalledIntervalMs?: number;
+  taskTimeoutMs?: number;
   ytDlpPath: string;
 }
 
@@ -98,9 +102,16 @@ async function processDownload(
   const taskDirectory = resolve(options.downloadsDirectory, job.data.taskId);
   const sourcePath = resolve(taskDirectory, 'source.mp4');
   const outputPath = resolve(taskDirectory, 'video.mp4');
+  const deadlineAt = Date.now() + (options.taskTimeoutMs ?? DEFAULT_TASK_TIMEOUT_MS);
 
   try {
     await accounting.markActive(job.data.taskId);
+    if (
+      job.data.preview.estimatedBytes !== null &&
+      job.data.preview.estimatedBytes > DOWNLOAD_MAX_FILE_BYTES
+    ) {
+      throw new DownloadFileTooLargeError();
+    }
     if (job.data.reusedArtifact) {
       if (
         job.data.reusedArtifact.expiresAt <= Date.now() ||
@@ -139,6 +150,9 @@ async function processDownload(
         job.data.preview.mediaUrl,
       ],
       {
+        deadlineAt,
+        measureResourceBytes: () => measureDirectoryBytes(taskDirectory),
+        maxResourceBytes: DOWNLOAD_MAX_FILE_BYTES,
         onProgress: (downloadedBytes, totalBytes) =>
           updateProgress(
             job,
@@ -151,6 +165,7 @@ async function processDownload(
       },
     );
     const downloaded = await stat(sourcePath);
+    if (downloaded.size >= DOWNLOAD_MAX_FILE_BYTES) throw new DownloadFileTooLargeError();
 
     await throwIfCancelled(options.redis, job.data.taskId);
     await updateProgress(job, 'merging', downloaded.size, 100);
@@ -169,10 +184,17 @@ async function processDownload(
         '+faststart',
         outputPath,
       ],
-      { redis: options.redis, taskId: job.data.taskId },
+      {
+        deadlineAt,
+        measureResourceBytes: () => measureFileBytes(outputPath),
+        maxResourceBytes: DOWNLOAD_MAX_FILE_BYTES,
+        redis: options.redis,
+        taskId: job.data.taskId,
+      },
     );
     await rm(sourcePath, { force: true });
     const output = await stat(outputPath);
+    if (output.size >= DOWNLOAD_MAX_FILE_BYTES) throw new DownloadFileTooLargeError();
     const completedAt = Date.now();
     const result = {
       completedAt,
@@ -184,24 +206,52 @@ async function processDownload(
     await accounting.settleCompleted(job.data.taskId, result);
     return result;
   } catch (error) {
-    await rm(taskDirectory, { force: true, recursive: true });
+    try {
+      await rm(taskDirectory, { force: true, recursive: true });
+    } catch (cleanupError) {
+      logMaintenanceError('download cleanup failed', cleanupError);
+      await settleFailed(accounting, job.data.taskId);
+      throw new UnrecoverableError('DOWNLOAD_SERVER_ERROR');
+    }
     if (error instanceof TaskCancelledError) {
       await accounting.settleCancelled(job.data.taskId);
       throw new UnrecoverableError('TASK_CANCELLED');
     }
+    if (error instanceof DownloadFileTooLargeError) {
+      await settleFailed(accounting, job.data.taskId);
+      throw new UnrecoverableError('DOWNLOAD_FILE_TOO_LARGE');
+    }
+    if (error instanceof DownloadTimeoutError) {
+      await settleFailed(accounting, job.data.taskId);
+      throw new UnrecoverableError('DOWNLOAD_TIMEOUT');
+    }
     if (error instanceof ProcessStartError) {
-      await accounting.settleFailed(job.data.taskId);
+      await settleFailed(accounting, job.data.taskId);
       throw new UnrecoverableError('DOWNLOAD_PROCESS_UNAVAILABLE');
     }
     if (error instanceof StaleReusableArtifactError) {
-      await accounting.settleFailed(job.data.taskId);
-      throw new UnrecoverableError('DOWNLOAD_FAILED');
+      await settleFailed(accounting, job.data.taskId);
+      throw new UnrecoverableError('DOWNLOAD_UPSTREAM_FAILURE');
+    }
+    if (!(error instanceof MediaProcessExitError)) {
+      logMaintenanceError('download processing failed', error);
+      await settleFailed(accounting, job.data.taskId);
+      throw new UnrecoverableError('DOWNLOAD_SERVER_ERROR');
     }
     const maxAttempts = job.opts.attempts ?? 1;
     if (job.attemptsMade + 1 >= maxAttempts) {
-      await accounting.settleFailed(job.data.taskId);
+      await settleFailed(accounting, job.data.taskId);
     }
-    throw new Error('DOWNLOAD_FAILED');
+    throw new Error('DOWNLOAD_UPSTREAM_FAILURE');
+  }
+}
+
+async function settleFailed(accounting: DownloadAccountingStore, taskId: string): Promise<void> {
+  try {
+    await accounting.settleFailed(taskId);
+  } catch (error) {
+    logMaintenanceError('download accounting settlement failed', error);
+    throw new UnrecoverableError('DOWNLOAD_SERVER_ERROR');
   }
 }
 
@@ -215,12 +265,20 @@ async function updateProgress(
 }
 
 interface ProcessOptions {
+  deadlineAt: number;
+  maxResourceBytes: number;
+  measureResourceBytes: () => Promise<number>;
   onProgress?: (downloadedBytes: number, totalBytes: number | null) => Promise<void>;
   redis: Redis;
   taskId: string;
 }
 
 class ProcessStartError extends Error {}
+class MediaProcessExitError extends Error {}
+class DownloadFileTooLargeError extends Error {}
+class DownloadTimeoutError extends Error {}
+class ProcessTerminationError extends Error {}
+class ResourceMonitorError extends Error {}
 class StaleReusableArtifactError extends Error {}
 class TaskCancelledError extends Error {}
 
@@ -230,8 +288,8 @@ function runProcess(
   options: ProcessOptions,
 ): Promise<void> {
   return new Promise((resolveProcess, rejectProcess) => {
-    let cancelled = false;
-    let checkingCancellation = false;
+    let checkingLimits = false;
+    let stopReason: Error | undefined;
     let termination: Promise<void> | undefined;
     let progressUpdates = Promise.resolve();
     let stdoutBuffer = '';
@@ -240,6 +298,14 @@ function runProcess(
       shell: false,
       stdio: ['ignore', options.onProgress ? 'pipe' : 'ignore', 'ignore'],
     });
+    const stop = (reason: Error): void => {
+      if (stopReason) return;
+      stopReason = reason;
+      termination = terminateProcessGroup(child).catch(() => {
+        throw new ProcessTerminationError();
+      });
+      void termination.catch(() => undefined);
+    };
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
       stdoutBuffer += chunk;
@@ -255,37 +321,50 @@ function runProcess(
       }
     });
 
-    const cancellationTimer = setInterval(() => {
-      if (checkingCancellation) return;
-      checkingCancellation = true;
-      void isCancelled(options.redis, options.taskId)
-        .then((taskCancelled) => {
-          if (!taskCancelled || cancelled) return;
-          cancelled = true;
-          termination = terminateProcessGroup(child);
-          void termination.catch(() => undefined);
+    const limitTimer = setInterval(() => {
+      if (checkingLimits || stopReason) return;
+      checkingLimits = true;
+      void Promise.all([
+        isCancelled(options.redis, options.taskId).catch(() => false),
+        options.measureResourceBytes().catch(() => {
+          stop(new ResourceMonitorError());
+          return 0;
+        }),
+      ])
+        .then(([taskCancelled, resourceBytes]) => {
+          if (taskCancelled) stop(new TaskCancelledError());
+          else if (resourceBytes >= options.maxResourceBytes) {
+            stop(new DownloadFileTooLargeError());
+          }
         })
-        .catch(() => undefined)
         .finally(() => {
-          checkingCancellation = false;
+          checkingLimits = false;
         });
-    }, 50);
+    }, RESOURCE_CHECK_INTERVAL_MS);
+    const timeoutTimer = setTimeout(
+      () => stop(new DownloadTimeoutError()),
+      Math.max(0, options.deadlineAt - Date.now()),
+    );
+
+    const clearGuards = (): void => {
+      clearInterval(limitTimer);
+      clearTimeout(timeoutTimer);
+    };
 
     child.once('error', () => {
-      clearInterval(cancellationTimer);
+      clearGuards();
       rejectProcess(new ProcessStartError());
     });
     child.once('close', (exitCode) => {
-      clearInterval(cancellationTimer);
+      clearGuards();
       void progressUpdates
-        .catch(() => undefined)
         .then(async () => {
-          if (cancelled) {
+          if (stopReason) {
             await termination;
-            throw new TaskCancelledError();
+            throw stopReason;
           }
           if (exitCode !== 0) {
-            throw new Error('Media process exited unsuccessfully');
+            throw new MediaProcessExitError();
           }
         })
         .then(
@@ -297,6 +376,37 @@ function runProcess(
         );
     });
   });
+}
+
+async function measureDirectoryBytes(directory: string): Promise<number> {
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if (isMissingPath(error)) return 0;
+    throw error;
+  }
+  const sizes = await Promise.all(
+    entries
+      .filter((entry) => entry.isFile())
+      .map((entry) => measureFileBytes(resolve(directory, entry.name))),
+  );
+  return sizes.reduce((total, size) => total + size, 0);
+}
+
+async function measureFileBytes(path: string): Promise<number> {
+  try {
+    return (await stat(path)).size;
+  } catch (error) {
+    if (isMissingPath(error)) return 0;
+    throw error;
+  }
+}
+
+function isMissingPath(error: unknown): boolean {
+  return (
+    error instanceof Error && 'code' in error && (error as NodeJS.ErrnoException).code === 'ENOENT'
+  );
 }
 
 async function throwIfCancelled(redis: Redis, taskId: string): Promise<void> {
@@ -389,4 +499,12 @@ function createSafeFileName(title: string): string {
 
 function safeErrorMessage(error: unknown): string {
   return error instanceof Error ? error.name : 'unknown';
+}
+
+function logMaintenanceError(event: string, error: unknown): void {
+  const code =
+    error instanceof Error && 'code' in error && typeof error.code === 'string'
+      ? error.code
+      : 'unknown';
+  console.error(event, JSON.stringify({ code, name: safeErrorMessage(error) }));
 }

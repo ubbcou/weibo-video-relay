@@ -1,6 +1,11 @@
 import { isIP } from 'node:net';
 
-import type { ApiErrorResponse, PreviewErrorCode, PreviewSuccessResponse } from '@ifnet/contracts';
+import {
+  DOWNLOAD_MAX_FILE_BYTES,
+  type ApiErrorResponse,
+  type PreviewErrorCode,
+  type PreviewSuccessResponse,
+} from '@ifnet/contracts';
 
 import {
   VideoInspectionError,
@@ -13,7 +18,6 @@ import { isWeiboVisitorRedirect } from '../runtime/weibo-inspector.js';
 import { PREVIEW_RESOLUTION_TIMEOUT_MS, PREVIEW_TOKEN_TTL_MS } from './preview-constants.js';
 import { signPreviewToken } from './preview-token.js';
 
-const MAX_BYTES = 500 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const ALLOWED_HOSTS = new Set([
   'm.weibo.cn',
@@ -278,7 +282,7 @@ function selectFormat(formats: readonly VideoFormat[]): VideoFormat {
   if (mp4Formats.length === 0) throw new PreviewError('NO_SUPPORTED_FORMAT', 422);
 
   const selected = mp4Formats.find(
-    (format) => format.estimatedBytes === null || format.estimatedBytes <= MAX_BYTES,
+    (format) => format.estimatedBytes === null || format.estimatedBytes <= DOWNLOAD_MAX_FILE_BYTES,
   );
   if (!selected) throw new PreviewError('VIDEO_TOO_LARGE', 422);
   return selected;

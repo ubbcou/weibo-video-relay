@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn } from 'node:child_process';
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, readFile, truncate, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -17,10 +17,30 @@ if (outputFlag < 0 || !outputPath || !mediaUrl) {
 if (process.env.FAKE_PROCESS_LOG) {
   await appendFile(process.env.FAKE_PROCESS_LOG, `download:start:${outputPath}\n`);
 }
+let startedAttempts = 1;
+if (process.env.FAKE_PROCESS_LOG) {
+  const log = await readFile(process.env.FAKE_PROCESS_LOG, 'utf8');
+  startedAttempts = log.match(/download:start/g)?.length ?? 1;
+}
 await mkdir(dirname(outputPath), { recursive: true });
 await writeFile(outputPath, Buffer.from('partial'));
 
-if (process.env.FAKE_DESCENDANT_MARKER) {
+if (process.env.FAKE_PROCESS_PID_FILE) {
+  await writeFile(process.env.FAKE_PROCESS_PID_FILE, String(process.pid));
+}
+
+if (process.env.FAKE_PARTIAL_ARTIFACTS === '1') {
+  await Promise.all([
+    writeFile(`${outputPath}.part`, Buffer.from('partial download')),
+    writeFile(`${outputPath}.audio`, Buffer.from('partial audio')),
+    writeFile(`${dirname(outputPath)}/video.mp4`, Buffer.from('incomplete mp4')),
+  ]);
+}
+
+if (
+  process.env.FAKE_DESCENDANT_MARKER &&
+  startedAttempts <= Number(process.env.FAKE_DESCENDANT_ATTEMPTS ?? 'Infinity')
+) {
   const descendantScript = [];
   if (process.env.FAKE_DESCENDANT_IGNORE_SIGTERM === '1') {
     descendantScript.push("process.on('SIGTERM', () => {})");
@@ -37,8 +57,21 @@ if (process.env.FAKE_DESCENDANT_MARKER) {
   spawn(process.execPath, ['-e', descendantScript.join(';')], { stdio: 'ignore' });
 }
 
-if (process.env.FAKE_DOWNLOAD_HANG === '1') {
-  await delay(60_000);
+if (process.env.FAKE_DOWNLOAD_GROW_TO_BYTES) {
+  const targetBytes = Number(process.env.FAKE_DOWNLOAD_GROW_TO_BYTES);
+  const stepBytes = Number(process.env.FAKE_DOWNLOAD_GROW_STEP_BYTES ?? 64 * 1024 * 1024);
+  for (let currentBytes = stepBytes; currentBytes <= targetBytes; currentBytes += stepBytes) {
+    await truncate(outputPath, Math.min(currentBytes, targetBytes));
+    await delay(Number(process.env.FAKE_DOWNLOAD_GROW_INTERVAL_MS ?? '20'));
+  }
+  await truncate(outputPath, targetBytes);
+}
+
+if (
+  process.env.FAKE_DOWNLOAD_HANG === '1' ||
+  startedAttempts <= Number(process.env.FAKE_DOWNLOAD_HANG_ATTEMPTS ?? '0')
+) {
+  await delay(Number(process.env.FAKE_DOWNLOAD_HANG_MS ?? '60000'));
 }
 
 if (process.env.FAKE_PROGRESS === '1') {
@@ -47,9 +80,11 @@ if (process.env.FAKE_PROGRESS === '1') {
 await delay(Number(process.env.FAKE_DOWNLOAD_DELAY_MS ?? '25'));
 let shouldFail = process.env.FAKE_DOWNLOAD_FAIL === '1';
 if (process.env.FAKE_DOWNLOAD_FAIL_ATTEMPTS && process.env.FAKE_PROCESS_LOG) {
-  const log = await readFile(process.env.FAKE_PROCESS_LOG, 'utf8');
-  const startedAttempts = log.match(/download:start/g)?.length ?? 0;
   shouldFail ||= startedAttempts <= Number(process.env.FAKE_DOWNLOAD_FAIL_ATTEMPTS);
+}
+if (process.env.FAKE_CLEANUP_FAILURE === '1') {
+  await chmod(dirname(outputPath), 0o500);
+  shouldFail = true;
 }
 if (shouldFail) {
   process.stderr.write(`upstream-secret ${outputPath}\n`);
