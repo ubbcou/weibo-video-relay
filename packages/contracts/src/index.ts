@@ -63,9 +63,18 @@ export interface ApiErrorResponse {
 }
 
 export interface CreateDownloadTaskResponse {
+  quota: DownloadQuota;
   status: 'queued';
   taskId: string;
   taskToken: string;
+}
+
+export interface DownloadQuota {
+  dailyRemaining: number;
+  globalBytesRemaining: number;
+  globalQueueRemaining: number;
+  minuteRemaining: number;
+  resetsAt: string;
 }
 
 export type DownloadErrorCode =
@@ -75,6 +84,11 @@ export type DownloadErrorCode =
   | 'TASK_UNAUTHORIZED'
   | 'TASK_NOT_CANCELLABLE'
   | 'TASK_CANCELLATION_PENDING'
+  | 'TASK_MINUTE_LIMIT'
+  | 'TASK_DAILY_LIMIT'
+  | 'TASK_IP_QUEUE_LIMIT'
+  | 'DOWNLOAD_QUEUE_FULL'
+  | 'DOWNLOAD_GLOBAL_BYTES_LIMIT'
   | 'DOWNLOAD_FAILED'
   | 'DOWNLOAD_PROCESS_UNAVAILABLE'
   | 'TASK_CANCELLED';
@@ -83,7 +97,9 @@ export interface DownloadApiErrorResponse {
   error: {
     code: DownloadErrorCode;
     message: string;
+    retryAfterSeconds?: number;
   };
+  quota?: DownloadQuota;
 }
 
 export type DownloadTaskResponse =
@@ -153,6 +169,12 @@ export interface DownloadJobData {
   };
   taskId: string;
   tokenHash: string;
+  reusedArtifact?: {
+    expiresAt: number;
+    fileName: string;
+    fileSize: number;
+    storageTaskId: string;
+  };
 }
 
 export interface DownloadJobProgress {
@@ -166,4 +188,5 @@ export interface DownloadJobResult {
   expiresAt: number;
   fileName: string;
   fileSize: number;
+  storageTaskId?: string;
 }

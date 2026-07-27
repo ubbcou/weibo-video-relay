@@ -7,6 +7,7 @@ import type { PreviewQuota, PreviewSuccessResponse, ReadyHealthResponse } from '
 
 import type { ExternalServices } from './runtime/external-services.js';
 import type { DownloadTaskService } from './download/task-service.js';
+import { DownloadAdmissionError } from './download/task-service.js';
 import {
   PREVIEW_CACHE_TTL_MS,
   PREVIEW_RESOLUTION_TIMEOUT_MS,
@@ -208,6 +209,23 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
           },
         });
       }
+      if (error instanceof DownloadAdmissionError) {
+        return sendDownloadAdmissionError(reply, error);
+      }
+      return sendDownloadUnavailable(reply);
+    }
+  });
+
+  app.get('/api/tasks/quota', async (request, reply) => {
+    if (!dependencies.downloadTasks) return sendDownloadUnavailable(reply);
+    try {
+      return reply.code(200).send(
+        await dependencies.downloadTasks.getQuota({
+          clientIp: request.ip,
+          now: dependencies.externalServices.now(),
+        }),
+      );
+    } catch {
       return sendDownloadUnavailable(reply);
     }
   });
@@ -328,6 +346,49 @@ function sendDownloadUnavailable(reply: FastifyReply) {
   return reply.code(503).send({
     error: { code: 'DOWNLOAD_QUEUE_UNAVAILABLE', message: '下载服务暂不可用，请稍后重试。' },
   });
+}
+
+function sendDownloadAdmissionError(reply: FastifyReply, error: DownloadAdmissionError) {
+  const { decision } = error;
+  const response = {
+    daily: {
+      code: 'TASK_DAILY_LIMIT',
+      message: '今天的下载任务次数已用完，请在额度重置后重试。',
+      statusCode: 429,
+    },
+    global_bytes: {
+      code: 'DOWNLOAD_GLOBAL_BYTES_LIMIT',
+      message: '今日全局生成额度已用完，请在额度重置后重试。',
+      statusCode: 503,
+    },
+    global_queue: {
+      code: 'DOWNLOAD_QUEUE_FULL',
+      message: '当前下载队列已满，请稍后重试。',
+      statusCode: 503,
+    },
+    ip_queue: {
+      code: 'TASK_IP_QUEUE_LIMIT',
+      message: '你已有两个任务正在排队，请稍后重试。',
+      statusCode: 429,
+    },
+    minute: {
+      code: 'TASK_MINUTE_LIMIT',
+      message: '下载任务创建过于频繁，请稍后重试。',
+      statusCode: 429,
+    },
+  } as const;
+  const selected = response[decision.limit];
+  return reply
+    .header('Retry-After', String(decision.retryAfterSeconds))
+    .code(selected.statusCode)
+    .send({
+      error: {
+        code: selected.code,
+        message: selected.message,
+        retryAfterSeconds: decision.retryAfterSeconds,
+      },
+      quota: decision.quota,
+    });
 }
 
 function createCachedPreviewResponse(

@@ -12,11 +12,16 @@ import {
   type DownloadJobProgress,
   type DownloadJobResult,
 } from '@ifnet/contracts';
+import {
+  createRedisDownloadAccountingStore,
+  type DownloadAccountingStore,
+} from '@ifnet/download-accounting';
 
 const FILE_RETENTION_MS = 30 * 60 * 1_000;
 const TASK_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export interface DownloadWorkerOptions {
+  accounting?: DownloadAccountingStore;
   downloadsDirectory: string;
   ffmpegPath: string;
   queueName: string;
@@ -61,6 +66,17 @@ async function processDownload(
 ): Promise<DownloadJobResult> {
   if (job.id !== job.data.taskId || !TASK_ID_PATTERN.test(job.data.taskId)) {
     throw new UnrecoverableError('DOWNLOAD_PROCESS_UNAVAILABLE');
+  }
+
+  const accounting = options.accounting ?? createRedisDownloadAccountingStore(options.redis);
+  await accounting.markActive(job.data.taskId);
+
+  if (job.data.reusedArtifact) {
+    await accounting.settleCompleted(job.data.taskId, job.data.reusedArtifact);
+    return {
+      completedAt: Date.now(),
+      ...job.data.reusedArtifact,
+    };
   }
 
   const taskDirectory = resolve(options.downloadsDirectory, job.data.taskId);
@@ -122,17 +138,30 @@ async function processDownload(
     await rm(sourcePath, { force: true });
     const output = await stat(outputPath);
     const completedAt = Date.now();
-    return {
+    const result = {
       completedAt,
       expiresAt: completedAt + FILE_RETENTION_MS,
       fileName: createSafeFileName(job.data.preview.title),
       fileSize: output.size,
+      storageTaskId: job.data.taskId,
     };
+    await accounting.settleCompleted(job.data.taskId, result);
+    return result;
   } catch (error) {
     await rm(taskDirectory, { force: true, recursive: true });
-    if (error instanceof TaskCancelledError) throw new UnrecoverableError('TASK_CANCELLED');
+    if (error instanceof TaskCancelledError) {
+      await accounting.settleCancelled(job.data.taskId);
+      throw new UnrecoverableError('TASK_CANCELLED');
+    }
     if (error instanceof ProcessStartError) {
+      await accounting.settleFailed(job.data.taskId);
       throw new UnrecoverableError('DOWNLOAD_PROCESS_UNAVAILABLE');
+    }
+    const maxAttempts = job.opts.attempts ?? 1;
+    if (job.attemptsMade + 1 < maxAttempts) {
+      await accounting.markRetry(job.data.taskId, Date.now());
+    } else {
+      await accounting.settleFailed(job.data.taskId);
     }
     throw new Error('DOWNLOAD_FAILED');
   }

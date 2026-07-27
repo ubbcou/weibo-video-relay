@@ -4,6 +4,7 @@ import type {
   ApiErrorResponse,
   CreateDownloadTaskResponse,
   DownloadApiErrorResponse,
+  DownloadQuota,
   DownloadTaskResponse,
   PreviewErrorCode,
   PreviewQuota,
@@ -43,6 +44,7 @@ export function App() {
   const [url, setUrl] = useState('');
   const [state, setState] = useState<PreviewState>({ status: 'idle' });
   const [quota, setQuota] = useState<PreviewQuota>();
+  const [downloadQuota, setDownloadQuota] = useState<DownloadQuota>();
   const [taskState, setTaskState] = useState<TaskState>({ status: 'idle' });
   const [storedTasks, setStoredTasks] = useState<StoredTask[]>(readStoredTasks);
   const [storageDay, setStorageDay] = useState(() => shanghaiDay(Date.now()));
@@ -50,6 +52,17 @@ export function App() {
   useEffect(() => {
     window.localStorage.setItem(TASK_STORAGE_KEY, JSON.stringify(storedTasks));
   }, [storedTasks]);
+
+  useEffect(() => {
+    const abortController = new AbortController();
+    void fetch('/api/tasks/quota', { signal: abortController.signal })
+      .then(async (response) => {
+        if (!response.ok) return;
+        setDownloadQuota((await response.json()) as DownloadQuota);
+      })
+      .catch(() => undefined);
+    return () => abortController.abort();
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -117,9 +130,13 @@ export function App() {
       });
       const result = (await response.json()) as
         CreateDownloadTaskResponse | DownloadApiErrorResponse;
+      if ('quota' in result && result.quota) setDownloadQuota(result.quota);
       if (!response.ok || 'error' in result) {
         setTaskState({
-          message: 'error' in result ? result.error.message : '下载任务创建失败，请稍后重试。',
+          message:
+            'error' in result
+              ? formatDownloadErrorMessage(result)
+              : '下载任务创建失败，请稍后重试。',
           status: 'error',
         });
         return;
@@ -196,7 +213,8 @@ export function App() {
                 </Button>
               </div>
               <p className="form-hint">仅支持无需登录即可访问的公开微博视频。</p>
-              {quota ? <QuotaStatus quota={quota} /> : null}
+              {quota ? <PreviewQuotaStatus quota={quota} /> : null}
+              {downloadQuota ? <DownloadQuotaStatus quota={downloadQuota} /> : null}
             </form>
 
             {state.status === 'error' ? (
@@ -219,6 +237,7 @@ export function App() {
                 onCreateTask={() => void handleCreateTask(state.preview)}
                 onForgetTask={forgetTask}
                 preview={state.preview}
+                quota={downloadQuota}
                 taskState={taskState}
               />
             ) : null}
@@ -262,11 +281,27 @@ export function App() {
   );
 }
 
-function QuotaStatus({ quota }: { quota: PreviewQuota }) {
+function PreviewQuotaStatus({ quota }: { quota: PreviewQuota }) {
   return (
     <div className="quota-status" aria-live="polite">
       <span>今日剩余 {quota.dailyRemaining} 次</span>
       <span>本分钟剩余 {quota.minuteRemaining} 次</span>
+      <span>{formatResetTime(quota.resetsAt)} 重置</span>
+    </div>
+  );
+}
+
+function DownloadQuotaStatus({ quota }: { quota: DownloadQuota }) {
+  const unavailable = quota.globalQueueRemaining === 0 || quota.globalBytesRemaining === 0;
+  return (
+    <div
+      className={`download-quota-status${unavailable ? ' is-unavailable' : ''}`}
+      aria-live="polite"
+    >
+      <strong>下载额度</strong>
+      <span>今日个人剩余 {quota.dailyRemaining} 次</span>
+      <span>全局队列可用 {quota.globalQueueRemaining} 位</span>
+      <span>今日全局生成余量 {formatBytes(quota.globalBytesRemaining)}</span>
       <span>{formatResetTime(quota.resetsAt)} 重置</span>
     </div>
   );
@@ -318,11 +353,13 @@ function PreviewTicket({
   onCreateTask,
   onForgetTask,
   preview,
+  quota,
   taskState,
 }: {
   onCreateTask: () => void;
   onForgetTask: (taskId: string) => void;
   preview: PreviewSuccessResponse;
+  quota: DownloadQuota | undefined;
   taskState: TaskState;
 }) {
   return (
@@ -353,7 +390,13 @@ function PreviewTicket({
         {!preview.sizeKnown ? (
           <p className="runtime-note">大小暂不可知，生成文件时仍会强制校验 500 MB 上限。</p>
         ) : null}
-        <TaskAction onCreateTask={onCreateTask} onForgetTask={onForgetTask} taskState={taskState} />
+        <TaskAction
+          onCreateTask={onCreateTask}
+          onForgetTask={onForgetTask}
+          preview={preview}
+          quota={quota}
+          taskState={taskState}
+        />
       </div>
     </article>
   );
@@ -362,23 +405,29 @@ function PreviewTicket({
 function TaskAction({
   onCreateTask,
   onForgetTask,
+  preview,
+  quota,
   taskState,
 }: {
   onCreateTask: () => void;
   onForgetTask: (taskId: string) => void;
+  preview: PreviewSuccessResponse;
+  quota: DownloadQuota | undefined;
   taskState: TaskState;
 }) {
   if (taskState.status === 'idle' || taskState.status === 'creating') {
+    const unavailableReason = taskCreationUnavailableReason(preview, quota);
     return (
       <Button
         block
         className="create-task-button"
+        disabled={unavailableReason !== undefined}
         loading={taskState.status === 'creating'}
         onClick={onCreateTask}
         size="large"
         type="primary"
       >
-        生成下载文件
+        {unavailableReason ?? '生成下载文件'}
       </Button>
     );
   }
@@ -389,6 +438,30 @@ function TaskAction({
   return (
     <TrackedTask onForget={() => onForgetTask(taskState.record.taskId)} record={taskState.record} />
   );
+}
+
+function taskCreationUnavailableReason(
+  preview: PreviewSuccessResponse,
+  quota: DownloadQuota | undefined,
+): string | undefined {
+  if (!quota) return undefined;
+  if (quota.dailyRemaining === 0) return '今日个人下载额度已用完';
+  if (quota.globalQueueRemaining === 0) return '全局下载队列已满';
+  const requiredBytes = preview.estimatedBytes ?? 500 * 1024 * 1024;
+  if (quota.globalBytesRemaining < requiredBytes) return '今日全局生成额度不足';
+  return undefined;
+}
+
+function formatDownloadErrorMessage(result: DownloadApiErrorResponse): string {
+  const retryAfterSeconds = result.error.retryAfterSeconds;
+  if (retryAfterSeconds === undefined) return result.error.message;
+  if (
+    result.error.code === 'TASK_DAILY_LIMIT' ||
+    result.error.code === 'DOWNLOAD_GLOBAL_BYTES_LIMIT'
+  ) {
+    return `${result.error.message}${result.quota ? `${formatResetTime(result.quota.resetsAt)} 重置。` : ''}`;
+  }
+  return `${result.error.message}约 ${retryAfterSeconds} 秒后可重试。`;
 }
 
 function TrackedTask({ onForget, record }: { onForget: () => void; record: StoredTask }) {

@@ -1,0 +1,398 @@
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { createSuccessfulExternalServices } from './support/external-services.js';
+import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
+import { createSuccessfulVideoInspection } from './support/video-inspection.js';
+
+const harnesses: HttpHarness[] = [];
+const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
+
+afterEach(async () => {
+  await Promise.all(harnesses.splice(0).map((harness) => harness.close()));
+});
+
+describe('download usage quotas', () => {
+  it('counts tasks only after enqueue and enforces the per-IP minute and Shanghai-day limits', async () => {
+    let now = Math.floor(Date.now() / 60_000) * 60_000;
+    const resetsAt = nextShanghaiReset(now);
+    const clientIp = '203.0.113.60';
+    const harness = await createQuotaHarness(() => now);
+    harnesses.push(harness);
+
+    const initial = await harness.app.inject({
+      method: 'GET',
+      remoteAddress: clientIp,
+      url: '/api/tasks/quota',
+    });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json()).toMatchObject({
+      dailyRemaining: 5,
+      globalQueueRemaining: 50,
+      minuteRemaining: 5,
+      resetsAt: new Date(resetsAt).toISOString(),
+    });
+
+    const previewToken = await createPreviewToken(harness, clientIp);
+    for (let index = 0; index < 5; index += 1) {
+      const created = await createTask(harness, previewToken, clientIp);
+      expect(created.statusCode).toBe(201);
+      expect(created.json().quota).toMatchObject({
+        dailyRemaining: 4 - index,
+        minuteRemaining: 4 - index,
+      });
+      await waitForTerminalTask(harness, created.json(), clientIp);
+    }
+
+    const minuteLimited = await createTask(harness, previewToken, clientIp);
+    expect(minuteLimited.statusCode).toBe(429);
+    expect(minuteLimited.headers['retry-after']).toBe('60');
+    expect(minuteLimited.json()).toMatchObject({
+      error: {
+        code: 'TASK_MINUTE_LIMIT',
+        message: '下载任务创建过于频繁，请稍后重试。',
+        retryAfterSeconds: 60,
+      },
+      quota: { dailyRemaining: 0, minuteRemaining: 0 },
+    });
+
+    now += 60_000;
+    const dailyLimited = await createTask(harness, previewToken, clientIp);
+    expect(dailyLimited.statusCode).toBe(429);
+    expect(dailyLimited.headers['retry-after']).toBe(String((resetsAt - now) / 1_000));
+    expect(dailyLimited.json()).toMatchObject({
+      error: {
+        code: 'TASK_DAILY_LIMIT',
+        message: '今天的下载任务次数已用完，请在额度重置后重试。',
+      },
+      quota: { dailyRemaining: 0, minuteRemaining: 5 },
+    });
+  });
+
+  it('atomically limits each IP to two queued tasks and the global queue to fifty', async () => {
+    const now = Date.now();
+    const harness = await createHttpHarness({
+      externalServices: createSuccessfulExternalServices({ now: vi.fn(() => now) }),
+      workerEnvironment: {
+        FAKE_DOWNLOAD_HANG: '1',
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+    const secondApi = await harness.createApi(
+      createSuccessfulExternalServices({ now: vi.fn(() => now) }),
+    );
+    const previewToken = await createPreviewToken(harness, '203.0.113.61');
+
+    const active = await createTask(harness, previewToken, '203.0.113.61');
+    expect(active.statusCode).toBe(201);
+    await waitForTaskStatus(harness, active.json(), '203.0.113.61', 'downloading');
+
+    expect((await createTask(harness, previewToken, '203.0.113.61')).statusCode).toBe(201);
+    expect((await createTask(harness, previewToken, '203.0.113.61')).statusCode).toBe(201);
+    const ipLimited = await createTask(harness, previewToken, '203.0.113.61');
+    expect(ipLimited.statusCode).toBe(429);
+    expect(ipLimited.headers['retry-after']).toBe('2');
+    expect(ipLimited.json()).toMatchObject({ error: { code: 'TASK_IP_QUEUE_LIMIT' } });
+
+    const competitors = Array.from({ length: 49 }, (_, index) => {
+      const app = index % 2 === 0 ? harness.app : secondApi;
+      return app.inject({
+        method: 'POST',
+        payload: { previewToken },
+        remoteAddress: `198.51.100.${index + 1}`,
+        url: '/api/tasks',
+      });
+    });
+    const responses = await Promise.all(competitors);
+    expect(responses.filter((response) => response.statusCode === 201)).toHaveLength(48);
+    const queueFull = responses.find((response) => response.statusCode === 503);
+    expect(queueFull?.headers['retry-after']).toBe('2');
+    expect(queueFull?.json()).toMatchObject({
+      error: { code: 'DOWNLOAD_QUEUE_FULL', retryAfterSeconds: 2 },
+      quota: { globalQueueRemaining: 0 },
+    });
+  });
+
+  it('corrects the byte reservation on completion and does not charge a cached file twice', async () => {
+    const now = Date.now();
+    const harness = await createHttpHarness({
+      externalServices: createSuccessfulExternalServices({ now: vi.fn(() => now) }),
+      workerEnvironment: {
+        FAKE_DOWNLOAD_DELAY_MS: '300',
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+    const firstIp = '203.0.113.62';
+    const previewToken = await createPreviewToken(harness, firstIp);
+    const created = await createTask(harness, previewToken, firstIp);
+    expect(created.statusCode).toBe(201);
+    await waitForTaskStatus(harness, created.json(), firstIp, 'downloading');
+
+    const reserved = await getQuota(harness, firstIp);
+    expect(reserved.globalBytesRemaining).toBe(10 * 1024 ** 3 - 120 * 1024 ** 2);
+
+    const completed = await waitForTaskStatusResponse(
+      harness,
+      created.json(),
+      firstIp,
+      'completed',
+    );
+    const actualFileSize = completed.json().fileSize as number;
+    const corrected = await getQuota(harness, firstIp);
+    expect(corrected.globalBytesRemaining).toBe(10 * 1024 ** 3 - actualFileSize);
+
+    const secondIp = '203.0.113.63';
+    const reused = await createTask(harness, previewToken, secondIp);
+    expect(reused.statusCode).toBe(201);
+    expect(reused.json()).toMatchObject({
+      quota: { dailyRemaining: 4 },
+      taskId: expect.not.stringMatching(created.json().taskId as string),
+      taskToken: expect.not.stringMatching(created.json().taskToken as string),
+    });
+    await waitForTaskStatus(harness, reused.json(), secondIp, 'completed');
+    expect((await getQuota(harness, secondIp)).globalBytesRemaining).toBe(
+      10 * 1024 ** 3 - actualFileSize,
+    );
+
+    const reusedDownload = await harness.app.inject({
+      headers: { authorization: `Bearer ${reused.json().taskToken as string}` },
+      method: 'GET',
+      remoteAddress: secondIp,
+      url: `/api/tasks/${reused.json().taskId as string}/download`,
+    });
+    expect(reusedDownload.statusCode).toBe(200);
+    expect(reusedDownload.headers['x-accel-redirect']).toBe(
+      `/protected-downloads/${created.json().taskId as string}/video.mp4`,
+    );
+  });
+
+  it('releases reservations after final failure or cancellation without refunding task counts', async () => {
+    const now = Date.now();
+    const failedHarness = await createHttpHarness({
+      externalServices: createSuccessfulExternalServices({ now: vi.fn(() => now) }),
+      workerEnvironment: {
+        FAKE_DOWNLOAD_FAIL: '1',
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(failedHarness);
+    const failedIp = '203.0.113.64';
+    const failedPreview = await createPreviewToken(failedHarness, failedIp);
+    const failedTask = await createTask(failedHarness, failedPreview, failedIp);
+    await waitForTaskStatus(failedHarness, failedTask.json(), failedIp, 'failed');
+    expect(await getQuota(failedHarness, failedIp)).toMatchObject({
+      dailyRemaining: 4,
+      globalBytesRemaining: 10 * 1024 ** 3,
+      minuteRemaining: 4,
+    });
+
+    const cancelledHarness = await createHttpHarness({
+      externalServices: createSuccessfulExternalServices({ now: vi.fn(() => now) }),
+      workerEnvironment: {
+        FAKE_DOWNLOAD_HANG: '1',
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(cancelledHarness);
+    const activeIp = '203.0.113.65';
+    const queuedIp = '203.0.113.66';
+    const previewToken = await createPreviewToken(cancelledHarness, activeIp);
+    const active = await createTask(cancelledHarness, previewToken, activeIp);
+    await waitForTaskStatus(cancelledHarness, active.json(), activeIp, 'downloading');
+    const queued = await createTask(cancelledHarness, previewToken, queuedIp);
+    expect((await getQuota(cancelledHarness, queuedIp)).globalBytesRemaining).toBe(
+      10 * 1024 ** 3 - 240 * 1024 ** 2,
+    );
+
+    expect((await cancelTask(cancelledHarness, queued.json(), queuedIp)).statusCode).toBe(200);
+    expect(await getQuota(cancelledHarness, queuedIp)).toMatchObject({
+      dailyRemaining: 4,
+      globalBytesRemaining: 10 * 1024 ** 3 - 120 * 1024 ** 2,
+    });
+    expect((await cancelTask(cancelledHarness, active.json(), activeIp)).statusCode).toBe(200);
+    expect(await getQuota(cancelledHarness, activeIp)).toMatchObject({
+      dailyRemaining: 4,
+      globalBytesRemaining: 10 * 1024 ** 3,
+    });
+  });
+
+  it('reserves 500 MB for unknown sizes and keeps cross-day accounting in its original bucket', async () => {
+    let now = Math.floor(Date.now() / 60_000) * 60_000;
+    const harness = await createHttpHarness({
+      externalServices: createUnknownSizeExternalServices(() => now),
+      workerEnvironment: {
+        FAKE_DOWNLOAD_HANG: '1',
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+    const previewToken = await createPreviewToken(harness, '192.0.2.1');
+    const tasks = [];
+    for (let index = 0; index < 20; index += 1) {
+      const response = await createTask(harness, previewToken, `192.0.2.${index + 1}`);
+      expect(response.statusCode).toBe(201);
+      tasks.push(response.json() as { taskId: string; taskToken: string });
+      if (index === 0) {
+        await waitForTaskStatus(harness, tasks[0]!, '192.0.2.1', 'downloading');
+      }
+    }
+
+    const exhausted = await createTask(harness, previewToken, '192.0.2.30');
+    expect(exhausted.statusCode).toBe(503);
+    expect(exhausted.json()).toMatchObject({
+      error: { code: 'DOWNLOAD_GLOBAL_BYTES_LIMIT' },
+      quota: { globalBytesRemaining: 240 * 1024 ** 2 },
+    });
+
+    now = nextShanghaiReset(now);
+    expect(await getQuota(harness, '192.0.2.30')).toMatchObject({
+      dailyRemaining: 5,
+      globalBytesRemaining: 10 * 1024 ** 3,
+      minuteRemaining: 5,
+    });
+    const nextDayPreviewToken = await createPreviewToken(harness, '192.0.2.30');
+    const nextDay = await createTask(harness, nextDayPreviewToken, '192.0.2.30');
+    expect(nextDay.statusCode).toBe(201);
+    expect((await getQuota(harness, '192.0.2.30')).globalBytesRemaining).toBe(
+      10 * 1024 ** 3 - 500 * 1024 ** 2,
+    );
+
+    expect((await cancelTask(harness, tasks[0]!, '192.0.2.1')).statusCode).toBe(200);
+    expect((await getQuota(harness, '192.0.2.30')).globalBytesRemaining).toBe(
+      10 * 1024 ** 3 - 500 * 1024 ** 2,
+    );
+  });
+});
+
+async function createQuotaHarness(now: () => number): Promise<HttpHarness> {
+  return createHttpHarness({
+    externalServices: createSuccessfulExternalServices({ now: vi.fn(now) }),
+    workerEnvironment: {
+      FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+      YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+    },
+  });
+}
+
+function createUnknownSizeExternalServices(now: () => number) {
+  return createSuccessfulExternalServices({
+    inspectVideo: vi.fn(async () => {
+      const inspection = createSuccessfulVideoInspection();
+      return {
+        ...inspection,
+        formats: inspection.formats.map((format) => ({ ...format, estimatedBytes: null })),
+      };
+    }),
+    now: vi.fn(now),
+  });
+}
+
+function nextShanghaiReset(now: number): number {
+  const offset = 8 * 60 * 60 * 1_000;
+  const day = Math.floor((now + offset) / (24 * 60 * 60 * 1_000));
+  return (day + 1) * 24 * 60 * 60 * 1_000 - offset;
+}
+
+async function createPreviewToken(harness: HttpHarness, remoteAddress: string): Promise<string> {
+  const preview = await harness.app.inject({
+    method: 'POST',
+    payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+    remoteAddress,
+    url: '/api/previews',
+  });
+  expect(preview.statusCode).toBe(200);
+  return preview.json().previewToken as string;
+}
+
+function createTask(harness: HttpHarness, previewToken: string, remoteAddress: string) {
+  return harness.app.inject({
+    method: 'POST',
+    payload: { previewToken },
+    remoteAddress,
+    url: '/api/tasks',
+  });
+}
+
+function cancelTask(
+  harness: HttpHarness,
+  task: { taskId: string; taskToken: string },
+  remoteAddress: string,
+) {
+  return harness.app.inject({
+    headers: { authorization: `Bearer ${task.taskToken}` },
+    method: 'DELETE',
+    remoteAddress,
+    url: `/api/tasks/${task.taskId}`,
+  });
+}
+
+async function getQuota(harness: HttpHarness, remoteAddress: string) {
+  const response = await harness.app.inject({
+    method: 'GET',
+    remoteAddress,
+    url: '/api/tasks/quota',
+  });
+  expect(response.statusCode).toBe(200);
+  return response.json() as {
+    dailyRemaining: number;
+    globalBytesRemaining: number;
+    globalQueueRemaining: number;
+    minuteRemaining: number;
+    resetsAt: string;
+  };
+}
+
+async function waitForTerminalTask(
+  harness: HttpHarness,
+  task: { taskId: string; taskToken: string },
+  remoteAddress: string,
+): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const response = await harness.app.inject({
+      headers: { authorization: `Bearer ${task.taskToken}` },
+      method: 'GET',
+      remoteAddress,
+      url: `/api/tasks/${task.taskId}`,
+    });
+    if (['completed', 'failed'].includes(response.json().status as string)) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for task ${task.taskId}`);
+}
+
+async function waitForTaskStatus(
+  harness: HttpHarness,
+  task: { taskId: string; taskToken: string },
+  remoteAddress: string,
+  status: string,
+): Promise<void> {
+  await waitForTaskStatusResponse(harness, task, remoteAddress, status);
+}
+
+async function waitForTaskStatusResponse(
+  harness: HttpHarness,
+  task: { taskId: string; taskToken: string },
+  remoteAddress: string,
+  status: string,
+) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const response = await harness.app.inject({
+      headers: { authorization: `Bearer ${task.taskToken}` },
+      method: 'GET',
+      remoteAddress,
+      url: `/api/tasks/${task.taskId}`,
+    });
+    if (response.json().status === status) return response;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for task ${task.taskId} to reach ${status}`);
+}

@@ -10,6 +10,7 @@ COPY . .
 
 RUN pnpm install --frozen-lockfile \
   && pnpm --filter @ifnet/contracts build \
+  && pnpm --filter @ifnet/download-accounting build \
   && pnpm --filter @ifnet/api build \
   && pnpm --filter @ifnet/worker build
 

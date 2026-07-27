@@ -15,6 +15,12 @@ import {
   type DownloadJobResult,
   type DownloadTaskResponse,
 } from '@ifnet/contracts';
+import {
+  createRedisDownloadAccountingStore,
+  type AdmissionDecision,
+  type DownloadAccountingStore,
+  type DownloadQuota,
+} from '@ifnet/download-accounting';
 
 import type { PreviewTokenPayload } from '../preview/preview-token.js';
 
@@ -46,13 +52,21 @@ export interface DownloadTaskService {
     now: number;
     preview: PreviewTokenPayload;
   }) => Promise<CreatedDownloadTask>;
+  getQuota: (input: { clientIp: string; now: number }) => Promise<DownloadQuota>;
   getTask: (input: TaskAuthorizationInput) => Promise<DownloadTaskSnapshot | null>;
   start: () => Promise<void>;
+}
+
+export class DownloadAdmissionError extends Error {
+  constructor(public readonly decision: Extract<AdmissionDecision, { allowed: false }>) {
+    super(`Download admission rejected: ${decision.limit}`);
+  }
 }
 
 export function createBullDownloadTaskService(
   redis: Redis,
   queueName = DOWNLOAD_QUEUE_NAME,
+  accounting: DownloadAccountingStore = createRedisDownloadAccountingStore(redis),
 ): DownloadTaskService {
   const queue = new Queue<DownloadJobData, DownloadJobResult, 'download'>(queueName, {
     connection: redis,
@@ -69,7 +83,7 @@ export function createBullDownloadTaskService(
       return {
         expiresAt: job.returnvalue.expiresAt,
         fileName: job.returnvalue.fileName,
-        internalPath: `/protected-downloads/${job.data.taskId}/video.mp4`,
+        internalPath: `/protected-downloads/${job.returnvalue.storageTaskId ?? job.data.taskId}/video.mp4`,
       };
     },
     close: async () => queue.close(),
@@ -99,6 +113,7 @@ export function createBullDownloadTaskService(
         try {
           await job.remove();
           await acknowledgeCancellation(redis, input.taskId);
+          await accounting.settleCancelled(input.taskId);
         } catch {
           const currentState = await job.getState();
           if (currentState !== 'active') {
@@ -118,25 +133,40 @@ export function createBullDownloadTaskService(
       const taskId = randomUUID();
       const taskToken = randomBytes(32).toString('base64url');
       const { expiresAt: _previewExpiresAt, ...trustedPreview } = preview;
-      await queue.add(
-        'download',
-        {
-          clientIp,
-          createdAt: now,
-          preview: trustedPreview,
-          taskId,
-          tokenHash: hashTaskToken(taskToken),
-        },
-        {
-          attempts: DOWNLOAD_MAX_ATTEMPTS,
-          backoff: { delay: 100, type: 'exponential' },
-          jobId: taskId,
-          removeOnComplete: false,
-          removeOnFail: false,
-        },
-      );
-      return { status: 'queued', taskId, taskToken };
+      const admission = await accounting.admit({
+        cacheKey: `${preview.videoId}:${preview.formatId}`,
+        clientIp,
+        estimatedBytes: preview.estimatedBytes,
+        now,
+        taskId,
+      });
+      if (!admission.allowed) throw new DownloadAdmissionError(admission);
+      try {
+        await queue.add(
+          'download',
+          {
+            clientIp,
+            createdAt: now,
+            preview: trustedPreview,
+            reusedArtifact: admission.artifact,
+            taskId,
+            tokenHash: hashTaskToken(taskToken),
+          },
+          {
+            attempts: DOWNLOAD_MAX_ATTEMPTS,
+            backoff: { delay: 100, type: 'exponential' },
+            jobId: taskId,
+            removeOnComplete: false,
+            removeOnFail: false,
+          },
+        );
+      } catch (error) {
+        await accounting.rollbackAdmission(taskId);
+        throw error;
+      }
+      return { quota: admission.quota, status: 'queued', taskId, taskToken };
     },
+    getQuota: (input) => accounting.getQuota(input.clientIp, input.now),
     getTask: async (input) => {
       const job = await getAuthorizedJob(queue, input);
       if (!job) {
