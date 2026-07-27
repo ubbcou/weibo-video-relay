@@ -196,6 +196,7 @@ async function followRedirects(
     const addresses = await resolveSafeAddresses(externalServices, currentUrl.hostname, signal);
     const response = await externalServices.requestPinnedHttp({
       approvedAddresses: addresses,
+      method: 'GET',
       signal,
       url: currentUrl,
     });

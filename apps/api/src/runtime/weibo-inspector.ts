@@ -181,8 +181,8 @@ async function createVisitorCookie(
     const subp = readString(data?.subp);
     if (
       readNumber(payload?.retcode) !== 20_000_000 ||
-      !sub?.match(/^[A-Za-z0-9_-]+$/) ||
-      !subp?.match(/^[A-Za-z0-9_-]+$/)
+      !sub?.match(/^[A-Za-z0-9._-]+$/) ||
+      !subp?.match(/^[A-Za-z0-9._-]+$/)
     ) {
       throw new VideoInspectionError('upstream_failure');
     }

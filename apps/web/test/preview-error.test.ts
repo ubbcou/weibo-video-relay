@@ -1,0 +1,15 @@
+import { describe, expect, it } from 'vitest';
+
+import { formatPreviewErrorMessage } from '../src/preview-error.js';
+
+describe('preview error message', () => {
+  it('tells the visitor when a minute-limited preview can be retried', () => {
+    expect(
+      formatPreviewErrorMessage({
+        code: 'PREVIEW_MINUTE_LIMIT',
+        message: '解析请求过于频繁，请稍后重试。',
+        retryAfterSeconds: 37,
+      }),
+    ).toBe('解析请求过于频繁，请稍后重试。约 37 秒后可重试。');
+  });
+});

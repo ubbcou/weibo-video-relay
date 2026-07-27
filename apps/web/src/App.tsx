@@ -8,6 +8,8 @@ import type {
 } from '@ifnet/contracts';
 import { Alert, Button, ConfigProvider, Input, Spin } from 'antd';
 
+import { formatPreviewErrorMessage } from './preview-error.js';
+
 type PreviewState =
   | { status: 'idle' }
   | { status: 'loading' }
@@ -36,7 +38,10 @@ export function App() {
       if (!response.ok || 'error' in result) {
         setState({
           code: 'error' in result ? result.error.code : undefined,
-          message: 'error' in result ? result.error.message : '视频解析失败，请稍后重试。',
+          message:
+            'error' in result
+              ? formatPreviewErrorMessage(result.error)
+              : '视频解析失败，请稍后重试。',
           status: 'error',
         });
         return;

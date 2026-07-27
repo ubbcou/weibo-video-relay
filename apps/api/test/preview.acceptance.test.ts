@@ -64,6 +64,7 @@ interface WeiboUpstreamOptions {
   redirect?: (url: URL) => { location: string; statusCode: number } | undefined;
   statusResponse?: PinnedHttpResponse;
   title?: string;
+  visitorSubp?: string;
 }
 
 function createWeiboUpstream(options: WeiboUpstreamOptions = {}) {
@@ -92,12 +93,18 @@ function createWeiboUpstream(options: WeiboUpstreamOptions = {}) {
       }
       if (request.method === 'POST' && request.url.pathname === '/visitor/genvisitor2') {
         return {
-          body: 'window.visitor_gray_callback && visitor_gray_callback({"retcode":20000000,"data":{"sub":"visitor-sub","subp":"visitor-subp"}});',
+          body: `window.visitor_gray_callback && visitor_gray_callback(${JSON.stringify({
+            data: { sub: 'visitor-sub', subp: options.visitorSubp ?? 'visitor-subp' },
+            retcode: 20_000_000,
+          })});`,
           statusCode: 200,
         };
       }
     }
-    if ((request.method ?? 'HEAD') === 'HEAD') {
+    if (
+      (request.method ?? 'HEAD') === 'HEAD' ||
+      (request.method === 'GET' && request.url.pathname !== '/ajax/statuses/show')
+    ) {
       if (options.requiresVisitorSession && request.url.hostname === 'weibo.com') {
         return { location: visitorLocation, statusCode: 302 };
       }
@@ -548,6 +555,51 @@ describe('video preview HTTP API', () => {
       .filter((request) => request.headers?.cookie);
     expect(requestsWithCookie.length).toBeGreaterThan(0);
     expect(requestsWithCookie.every((request) => request.url.hostname === 'weibo.com')).toBe(true);
+  });
+
+  it('accepts dots in Weibo visitor SUBP credentials', async () => {
+    const upstream = createWeiboUpstream({
+      requiresVisitorSession: true,
+      visitorSubp: 'visitor.subp',
+    });
+    const { app } = createInspectorApp({ upstream });
+
+    const response = await app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+      url: '/api/previews',
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(
+      upstream.mock.calls.some(
+        ([request]) => request.headers?.cookie === 'SUB=visitor-sub; SUBP=visitor.subp',
+      ),
+    ).toBe(true);
+  });
+
+  it('uses GET when resolving a t.cn short link', async () => {
+    const requestPinnedHttp = vi.fn(async (request: PinnedHttpRequest) => {
+      if (request.url.hostname === 't.cn') {
+        return request.method === 'GET'
+          ? {
+              location: 'https://weibo.com/tv/show/1034:5054085358092320',
+              statusCode: 302,
+            }
+          : { statusCode: 200 };
+      }
+      return { statusCode: 200 };
+    });
+    const { app } = createApp({ requestPinnedHttp });
+
+    const response = await app.inject({
+      method: 'POST',
+      payload: { url: 'http://t.cn/AX9E36Cs' },
+      url: '/api/previews',
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(requestPinnedHttp.mock.calls[0]?.[0].method).toBe('GET');
   });
 
   it('revalidates every redirect and pins each request to its approved DNS result', async () => {
