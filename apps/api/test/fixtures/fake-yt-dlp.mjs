@@ -25,10 +25,6 @@ if (process.env.FAKE_PROCESS_LOG) {
 await mkdir(dirname(outputPath), { recursive: true });
 await writeFile(outputPath, Buffer.from('partial'));
 
-if (process.env.FAKE_PROCESS_PID_FILE) {
-  await writeFile(process.env.FAKE_PROCESS_PID_FILE, String(process.pid));
-}
-
 if (process.env.FAKE_PARTIAL_ARTIFACTS === '1') {
   await Promise.all([
     writeFile(`${outputPath}.part`, Buffer.from('partial download')),

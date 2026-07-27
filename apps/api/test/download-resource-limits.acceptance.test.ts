@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
+import { waitForStatus, type CreatedTask } from './support/download-tasks.js';
 import { createSuccessfulVideoInspection } from './support/video-inspection.js';
 
 const MAX_FILE_BYTES = 500 * 1024 * 1024;
@@ -222,11 +223,6 @@ describe('download resource limits', () => {
   });
 });
 
-interface CreatedTask {
-  taskId: string;
-  taskToken: string;
-}
-
 function createUnknownSizeExternalServices() {
   return createSuccessfulExternalServices({
     inspectVideo: vi.fn(async () => {
@@ -258,29 +254,6 @@ async function createTaskFromPreview(
   });
   expect(created.statusCode).toBe(201);
   return created.json() as CreatedTask;
-}
-
-function getTask(harness: HttpHarness, task: CreatedTask, remoteAddress: string) {
-  return harness.app.inject({
-    headers: { authorization: `Bearer ${task.taskToken}` },
-    method: 'GET',
-    remoteAddress,
-    url: `/api/tasks/${task.taskId}`,
-  });
-}
-
-async function waitForStatus(
-  harness: HttpHarness,
-  task: CreatedTask,
-  remoteAddress: string,
-  status: string,
-) {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    const response = await getTask(harness, task, remoteAddress);
-    if (response.statusCode === 200 && response.json().status === status) return response;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting for task ${task.taskId} to reach ${status}`);
 }
 
 async function waitForFile(path: string): Promise<string> {

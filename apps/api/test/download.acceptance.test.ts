@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
+import { getTask, waitForStatus, waitForTask, type CreatedTask } from './support/download-tasks.js';
 import { createSuccessfulVideoInspection } from './support/video-inspection.js';
 
 const harnesses: HttpHarness[] = [];
@@ -405,11 +406,6 @@ describe('protected MP4 download', () => {
   });
 });
 
-interface CreatedTask {
-  taskId: string;
-  taskToken: string;
-}
-
 async function createTask(
   harness: HttpHarness,
   previewToken: string,
@@ -423,15 +419,6 @@ async function createTask(
   });
   expect(response.statusCode).toBe(201);
   return response.json() as CreatedTask;
-}
-
-function getTask(harness: HttpHarness, task: CreatedTask, remoteAddress: string) {
-  return harness.app.inject({
-    headers: { authorization: `Bearer ${task.taskToken}` },
-    method: 'GET',
-    remoteAddress,
-    url: `/api/tasks/${task.taskId}`,
-  });
 }
 
 function cancelTask(harness: HttpHarness, task: CreatedTask, remoteAddress: string) {
@@ -452,21 +439,6 @@ async function createPreviewToken(harness: HttpHarness, remoteAddress: string): 
   });
   expect(preview.statusCode).toBe(200);
   return preview.json().previewToken as string;
-}
-
-async function waitForStatus(
-  harness: HttpHarness,
-  task: CreatedTask,
-  remoteAddress: string,
-  status: string,
-) {
-  return waitForTask(
-    harness,
-    task,
-    remoteAddress,
-    `to reach ${status}`,
-    (response) => response.statusCode === 200 && response.json().status === status,
-  );
 }
 
 async function waitForAttempt(
@@ -503,21 +475,6 @@ async function waitForProgress(
       response.json().status === 'downloading' &&
       response.json().progressPercent === progressPercent,
   );
-}
-
-async function waitForTask(
-  harness: HttpHarness,
-  task: CreatedTask,
-  remoteAddress: string,
-  expectation: string,
-  matches: (response: Awaited<ReturnType<typeof getTask>>) => boolean,
-) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const response = await getTask(harness, task, remoteAddress);
-    if (matches(response)) return response;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting for task ${task.taskId} ${expectation}`);
 }
 
 async function waitForFile(path: string): Promise<string> {

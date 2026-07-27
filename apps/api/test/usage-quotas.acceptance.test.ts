@@ -10,6 +10,10 @@ import { createRedisDownloadAccountingStore } from '@ifnet/download-accounting';
 
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
+import {
+  waitForStatus as waitForTaskStatusResponse,
+  waitForTask,
+} from './support/download-tasks.js';
 import { createSuccessfulVideoInspection } from './support/video-inspection.js';
 
 const harnesses: HttpHarness[] = [];
@@ -318,7 +322,13 @@ describe('download usage quotas', () => {
     await harness.crashWorker();
     await harness.restartWorker();
 
-    await waitForTaskStatus(harness, created.json(), clientIp, 'failed');
+    const failed = await waitForTaskStatusResponse(harness, created.json(), clientIp, 'failed');
+    expect(failed.json()).toMatchObject({
+      error: {
+        code: 'DOWNLOAD_SERVER_ERROR',
+        message: '服务器处理文件失败，请稍后重新创建任务。',
+      },
+    });
     expect(await getQuota(harness, clientIp)).toMatchObject({
       dailyRemaining: 4,
       globalBytesRemaining: 10 * 1024 ** 3,
@@ -547,17 +557,9 @@ async function waitForTerminalTask(
   task: { taskId: string; taskToken: string },
   remoteAddress: string,
 ): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const response = await harness.app.inject({
-      headers: { authorization: `Bearer ${task.taskToken}` },
-      method: 'GET',
-      remoteAddress,
-      url: `/api/tasks/${task.taskId}`,
-    });
-    if (['completed', 'failed'].includes(response.json().status as string)) return;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting for task ${task.taskId}`);
+  await waitForTask(harness, task, remoteAddress, 'to reach a terminal state', (response) =>
+    ['completed', 'failed'].includes(response.json().status as string),
+  );
 }
 
 async function waitForTaskStatus(
@@ -567,23 +569,4 @@ async function waitForTaskStatus(
   status: string,
 ): Promise<void> {
   await waitForTaskStatusResponse(harness, task, remoteAddress, status);
-}
-
-async function waitForTaskStatusResponse(
-  harness: HttpHarness,
-  task: { taskId: string; taskToken: string },
-  remoteAddress: string,
-  status: string,
-) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const response = await harness.app.inject({
-      headers: { authorization: `Bearer ${task.taskToken}` },
-      method: 'GET',
-      remoteAddress,
-      url: `/api/tasks/${task.taskId}`,
-    });
-    if (response.json().status === status) return response;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting for task ${task.taskId} to reach ${status}`);
 }

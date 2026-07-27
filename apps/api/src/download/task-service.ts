@@ -244,6 +244,16 @@ export function createBullDownloadTaskService(
         };
       }
       if (state === 'failed') {
+        if (job.failedReason === 'DOWNLOAD_UPSTREAM_FAILURE' && job.attemptsMade < maxAttempts) {
+          return {
+            attempt: getAttempt(job.attemptsMade, maxAttempts),
+            canCancel: true,
+            maxAttempts,
+            queuePosition: await getQueuePosition(queue, input.taskId, state),
+            status: 'queued',
+            taskId: input.taskId,
+          };
+        }
         const failure = downloadFailure(job.failedReason);
         return {
           attempt: getFinishedAttempt(job.attemptsMade, maxAttempts),
@@ -312,10 +322,15 @@ function downloadFailure(
         code: 'DOWNLOAD_TIMEOUT',
         message: '下载任务运行超时，已终止。',
       };
-    default:
+    case 'DOWNLOAD_UPSTREAM_FAILURE':
       return {
         code: 'DOWNLOAD_UPSTREAM_FAILURE',
         message: '上游视频下载失败，请稍后重新创建任务。',
+      };
+    default:
+      return {
+        code: 'DOWNLOAD_SERVER_ERROR',
+        message: '服务器处理文件失败，请稍后重新创建任务。',
       };
   }
 }
@@ -348,7 +363,7 @@ async function getQueuePosition(
     return waiting.length + Math.max(1, delayedIndex + 1);
   }
   const waitingIndex = waiting.findIndex((job) => job.id === taskId);
-  return Math.max(1, waitingIndex + 1);
+  return waitingIndex === -1 ? waiting.length + 1 : waitingIndex + 1;
 }
 
 interface CancellationRecord extends DownloadJobData {
