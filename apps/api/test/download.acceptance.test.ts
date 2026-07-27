@@ -84,7 +84,12 @@ describe('protected MP4 download', () => {
 
   it('runs one real BullMQ task at a time through download, merge, and completion', async () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
-    const externalServices = createSuccessfulExternalServices();
+    const externalServices = createSuccessfulExternalServices({
+      inspectVideo: vi.fn(async ({ url }) => ({
+        ...createSuccessfulVideoInspection(),
+        videoId: url.href.includes('second') ? 'second-video' : 'first-video',
+      })),
+    });
     const harness = await createHttpHarness({
       externalServices,
       workerEnvironment: {
@@ -102,9 +107,19 @@ describe('protected MP4 download', () => {
       url: '/api/previews',
     });
     const previewToken = preview.json().previewToken as string;
+    const secondPreview = await harness.app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:second' },
+      remoteAddress: '203.0.113.41',
+      url: '/api/previews',
+    });
 
     const first = await createTask(harness, previewToken, '203.0.113.41');
-    const second = await createTask(harness, previewToken, '203.0.113.41');
+    const second = await createTask(
+      harness,
+      secondPreview.json().previewToken as string,
+      '203.0.113.41',
+    );
     await waitForStatus(harness, first, '203.0.113.41', 'downloading');
     expect((await getTask(harness, second, '203.0.113.41')).json().status).toBe('queued');
     await waitForStatus(harness, first, '203.0.113.41', 'merging');
@@ -258,7 +273,12 @@ describe('protected MP4 download', () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
     const processLog = join(tmpdir(), `ifnet-retry-${Date.now()}.log`);
     const harness = await createHttpHarness({
-      externalServices: createSuccessfulExternalServices(),
+      externalServices: createSuccessfulExternalServices({
+        inspectVideo: vi.fn(async ({ url }) => ({
+          ...createSuccessfulVideoInspection(),
+          videoId: url.href.includes('second') ? 'second-video' : 'first-video',
+        })),
+      }),
       workerEnvironment: {
         FAKE_DOWNLOAD_DELAY_MS: '400',
         FAKE_DOWNLOAD_FAIL_ATTEMPTS: '2',
@@ -272,8 +292,13 @@ describe('protected MP4 download', () => {
 
     try {
       const previewToken = await createPreviewToken(harness, '203.0.113.44');
+      const secondPreviewToken = await createPreviewToken(
+        harness,
+        '203.0.113.44',
+        'https://weibo.com/tv/show/1034:second',
+      );
       const first = await createTask(harness, previewToken, '203.0.113.44');
-      const second = await createTask(harness, previewToken, '203.0.113.44');
+      const second = await createTask(harness, secondPreviewToken, '203.0.113.44');
 
       const queued = await getTask(harness, second, '203.0.113.44');
       expect(queued.json()).toMatchObject({
@@ -430,10 +455,14 @@ function cancelTask(harness: HttpHarness, task: CreatedTask, remoteAddress: stri
   });
 }
 
-async function createPreviewToken(harness: HttpHarness, remoteAddress: string): Promise<string> {
+async function createPreviewToken(
+  harness: HttpHarness,
+  remoteAddress: string,
+  url = 'https://weibo.com/tv/show/1034:5054085358092320',
+): Promise<string> {
   const preview = await harness.app.inject({
     method: 'POST',
-    payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+    payload: { url },
     remoteAddress,
     url: '/api/previews',
   });

@@ -131,9 +131,19 @@ export type DownloadTaskResponse =
       canCancel: false;
       downloadUrl: string;
       expiresAt: string;
+      expiresInSeconds: number;
       fileSize: number;
       maxAttempts: number;
       status: 'completed';
+      taskId: string;
+    }
+  | {
+      attempt: number;
+      canCancel: false;
+      expiresAt: string;
+      expiresInSeconds: 0;
+      maxAttempts: number;
+      status: 'expired';
       taskId: string;
     }
   | {
@@ -159,6 +169,9 @@ export type DownloadTaskResponse =
 export const DOWNLOAD_QUEUE_NAME = 'video-downloads';
 export const DOWNLOAD_CANCEL_KEY_PREFIX = 'download:cancelled:';
 export const DOWNLOAD_CANCEL_ACK_KEY_PREFIX = 'download:cancelled:ack:';
+export const DOWNLOAD_EXPIRED_KEY_PREFIX = 'download:expired:';
+export const DOWNLOAD_OWNER_CANCEL_KEY_PREFIX = 'download:owner-cancelled:';
+export const DOWNLOAD_REUSED_TASK_KEY_PREFIX = 'download:reused-task:';
 export const DOWNLOAD_MAX_ATTEMPTS = 3;
 export const DOWNLOAD_MAX_FILE_BYTES = 500 * 1024 * 1024;
 

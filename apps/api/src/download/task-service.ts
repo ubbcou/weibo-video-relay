@@ -9,6 +9,7 @@ import {
   DOWNLOAD_CANCEL_ACK_KEY_PREFIX,
   DOWNLOAD_CANCEL_KEY_PREFIX,
   DOWNLOAD_MAX_ATTEMPTS,
+  DOWNLOAD_OWNER_CANCEL_KEY_PREFIX,
   type CreateDownloadTaskResponse,
   type DownloadJobData,
   type DownloadJobProgress,
@@ -21,9 +22,32 @@ import {
   type AdmissionDecision,
   type DownloadAccountingStore,
   type DownloadQuota,
+  type ReusableArtifact,
 } from '@ifnet/download-accounting';
 
 import type { PreviewTokenPayload } from '../preview/preview-token.js';
+import {
+  artifactFileExists,
+  artifactFromJob,
+  hasExpiredMarker,
+  reconcileDownloadFiles,
+  type DownloadQueue,
+} from './file-lifecycle.js';
+import {
+  deleteReusedTask,
+  readReusedTask,
+  saveReusedTask,
+  type ReusedTaskRecord,
+} from './reused-task-store.js';
+import {
+  cancelledSnapshotFromJob,
+  createCancelledSnapshot,
+  createJobSnapshot,
+  createReusedTaskSnapshot,
+  getAttempt,
+  getFinishedAttempt,
+  resolveReusedArtifact,
+} from './task-snapshot.js';
 
 export type CreatedDownloadTask = CreateDownloadTaskResponse;
 
@@ -64,16 +88,30 @@ export class DownloadAdmissionError extends Error {
   }
 }
 
+const DEFAULT_FILE_CLEANUP_INTERVAL_MS = 5 * 60 * 1_000;
+
+export interface DownloadTaskServiceOptions {
+  accounting?: DownloadAccountingStore;
+  cleanupIntervalMs?: number;
+  downloadsDirectory?: string;
+  now?: () => number;
+  queueName?: string;
+}
+
 export function createBullDownloadTaskService(
   redis: Redis,
-  queueName = DOWNLOAD_QUEUE_NAME,
-  accounting: DownloadAccountingStore = createRedisDownloadAccountingStore(redis),
+  options: DownloadTaskServiceOptions = {},
 ): DownloadTaskService {
+  const queueName = options.queueName ?? DOWNLOAD_QUEUE_NAME;
+  const accounting = options.accounting ?? createRedisDownloadAccountingStore(redis);
+  const now = options.now ?? Date.now;
   const queue = new Queue<DownloadJobData, DownloadJobResult, 'download'>(queueName, {
     connection: redis,
   });
   let reconciliationTimer: ReturnType<typeof setInterval> | undefined;
+  let cleanupTimer: ReturnType<typeof setInterval> | undefined;
   let reconciliation: Promise<void> | undefined;
+  let cleanup: Promise<void> | undefined;
 
   const reconcileExpiredAdmissions = (): Promise<void> => {
     if (reconciliation) return reconciliation;
@@ -92,28 +130,85 @@ export function createBullDownloadTaskService(
     return reconciliation;
   };
 
+  const reconcileFiles = (): Promise<void> => {
+    if (!options.downloadsDirectory || cleanup) return cleanup ?? Promise.resolve();
+    cleanup = reconcileDownloadFiles({
+      accounting,
+      downloadsDirectory: options.downloadsDirectory,
+      now: now(),
+      queue,
+      redis,
+    }).finally(() => {
+      cleanup = undefined;
+    });
+    return cleanup;
+  };
+
   return {
     authorizeDownload: async (input) => {
+      const reusedTask = await getAuthorizedReusedTask(redis, input);
+      if (reusedTask) {
+        const artifact = await resolveReusedArtifact(queue, reusedTask);
+        if (
+          !artifact ||
+          artifact.expiresAt <= input.now ||
+          (await hasExpiredMarker(redis, reusedTask.sourceTaskId)) ||
+          !(await artifactFileExists(options.downloadsDirectory, artifact))
+        ) {
+          return null;
+        }
+        return createAuthorizedDownload(artifact);
+      }
       const job = await getAuthorizedJob(queue, input);
       if (!job) return null;
+      if (await getAuthorizedOwnerCancellation(redis, input)) return null;
       const state = await job.getState();
-      if (state !== 'completed' || !job.returnvalue || job.returnvalue.expiresAt <= input.now) {
+      if (state !== 'completed' || !job.returnvalue) {
         return null;
       }
-      return {
-        expiresAt: job.returnvalue.expiresAt,
-        fileName: job.returnvalue.fileName,
-        internalPath: `/protected-downloads/${job.returnvalue.storageTaskId ?? job.data.taskId}/video.mp4`,
-      };
+      const artifact = artifactFromJob(job)!;
+      if (
+        artifact.expiresAt <= input.now ||
+        (await hasExpiredMarker(redis, input.taskId)) ||
+        !(await artifactFileExists(options.downloadsDirectory, artifact))
+      ) {
+        return null;
+      }
+      return createAuthorizedDownload(artifact);
     },
     close: async () => {
       if (reconciliationTimer) clearInterval(reconciliationTimer);
+      if (cleanupTimer) clearInterval(cleanupTimer);
+      await Promise.all([reconciliation, cleanup]);
       await queue.close();
     },
     cancelTask: async (input) => {
+      const reusedTask = await getAuthorizedReusedTask(redis, input);
+      if (reusedTask) {
+        if (reusedTask.cancelled) return 'not-cancellable';
+        const snapshot = await createReusedTaskSnapshot({
+          downloadsDirectory: options.downloadsDirectory,
+          now: input.now,
+          queue,
+          redis,
+          task: reusedTask,
+        });
+        if (!snapshot.canCancel) return 'not-cancellable';
+        reusedTask.cancelled = true;
+        await saveReusedTask(redis, reusedTask);
+        await accounting.releaseReuseFollower(reusedTask.sourceTaskId, reusedTask.taskId);
+        return createCancelledSnapshot({
+          attempt: snapshot.attempt,
+          maxAttempts: snapshot.maxAttempts,
+          taskId: reusedTask.taskId,
+        });
+      }
       const job = await getAuthorizedJob(queue, input);
       if (!job) {
-        return (await getAuthorizedCancellation(redis, input)) ? 'not-cancellable' : null;
+        return (await getAuthorizedCancellation(redis, input)) ||
+          (await getAuthorizedOwnerCancellation(redis, input))
+          ? 'not-cancellable'
+          : null;
       }
 
       const state = await job.getState();
@@ -126,6 +221,23 @@ export function createBullDownloadTaskService(
       }
 
       const cancellation = createCancellationRecord(job.data, job.attemptsMade);
+      const hasFollowers = await accounting.prepareSourceCancellation(
+        `${job.data.preview.videoId}:${job.data.preview.formatId}`,
+        input.taskId,
+      );
+      if (hasFollowers) {
+        await redis.set(
+          ownerCancellationKey(input.taskId),
+          JSON.stringify(cancellation),
+          'EX',
+          24 * 60 * 60,
+        );
+        return createCancelledSnapshot({
+          attempt: getAttempt(job.attemptsMade, job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS),
+          maxAttempts: job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS,
+          taskId: input.taskId,
+        });
+      }
       await redis.set(
         cancellationKey(input.taskId),
         JSON.stringify(cancellation),
@@ -150,7 +262,7 @@ export function createBullDownloadTaskService(
       } else if (!(await waitForCancellationAck(redis, input.taskId))) {
         return 'cancellation-pending';
       }
-      return createCancelledSnapshot(job);
+      return cancelledSnapshotFromJob(job);
     },
     createTask: async ({ clientIp, now, preview }) => {
       await reconcileExpiredAdmissions();
@@ -166,6 +278,28 @@ export function createBullDownloadTaskService(
         taskId,
       });
       if (!admission.allowed) throw new DownloadAdmissionError(admission);
+      if (admission.artifact || admission.reuseSourceTaskId) {
+        const reusedTask: ReusedTaskRecord = {
+          artifact: admission.artifact,
+          cancelled: false,
+          clientIp,
+          createdAt: now,
+          sourceTaskId: admission.artifact?.storageTaskId ?? admission.reuseSourceTaskId!,
+          taskId,
+          tokenHash: hashTaskToken(taskToken),
+        };
+        try {
+          await saveReusedTask(redis, reusedTask);
+          await accounting.commitAdmission(taskId);
+          await accounting.settleReused(taskId);
+        } catch (error) {
+          await deleteReusedTask(redis, taskId);
+          await accounting.releaseReuseFollower(reusedTask.sourceTaskId, taskId);
+          await accounting.rollbackAdmission(taskId);
+          throw error;
+        }
+        return { quota: admission.quota, status: 'queued', taskId, taskToken };
+      }
       try {
         await queue.add(
           'download',
@@ -206,18 +340,38 @@ export function createBullDownloadTaskService(
       return accounting.getQuota(input.clientIp, input.now);
     },
     getTask: async (input) => {
+      const reusedTask = await getAuthorizedReusedTask(redis, input);
+      if (reusedTask) {
+        return createReusedTaskSnapshot({
+          downloadsDirectory: options.downloadsDirectory,
+          now: input.now,
+          queue,
+          redis,
+          task: reusedTask,
+        });
+      }
       const job = await getAuthorizedJob(queue, input);
       if (!job) {
-        const cancellation = await getAuthorizedCancellation(redis, input);
+        const cancellation =
+          (await getAuthorizedCancellation(redis, input)) ??
+          (await getAuthorizedOwnerCancellation(redis, input));
         return cancellation
           ? createCancelledSnapshot({
-              attemptsMade: cancellation.attemptsMade,
-              data: cancellation,
-              opts: { attempts: DOWNLOAD_MAX_ATTEMPTS },
+              attempt: getFinishedAttempt(cancellation.attemptsMade, DOWNLOAD_MAX_ATTEMPTS),
+              maxAttempts: DOWNLOAD_MAX_ATTEMPTS,
+              taskId: cancellation.taskId,
             })
           : null;
       }
 
+      const ownerCancellation = await getAuthorizedOwnerCancellation(redis, input);
+      if (ownerCancellation) {
+        return createCancelledSnapshot({
+          attempt: getAttempt(ownerCancellation.attemptsMade, DOWNLOAD_MAX_ATTEMPTS),
+          maxAttempts: DOWNLOAD_MAX_ATTEMPTS,
+          taskId: input.taskId,
+        });
+      }
       const cancellation = await getAuthorizedCancellation(redis, input);
       const state = await job.getState();
       if (
@@ -225,114 +379,61 @@ export function createBullDownloadTaskService(
         ((await hasCancellationAck(redis, input.taskId)) ||
           (state === 'failed' && job.failedReason === 'TASK_CANCELLED'))
       ) {
-        return createCancelledSnapshot(job);
+        return cancelledSnapshotFromJob(job);
       }
 
-      const maxAttempts = job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS;
-      const attempt = getAttempt(job.attemptsMade, maxAttempts);
-      if (state === 'completed' && job.returnvalue) {
-        if (job.returnvalue.expiresAt <= input.now) return null;
-        return {
-          downloadUrl: `/api/tasks/${input.taskId}/download`,
-          attempt,
-          canCancel: false,
-          expiresAt: new Date(job.returnvalue.expiresAt).toISOString(),
-          fileSize: job.returnvalue.fileSize,
-          maxAttempts,
-          status: 'completed',
-          taskId: input.taskId,
-        };
-      }
-      if (state === 'failed') {
-        if (job.failedReason === 'DOWNLOAD_UPSTREAM_FAILURE' && job.attemptsMade < maxAttempts) {
-          return {
-            attempt: getAttempt(job.attemptsMade, maxAttempts),
-            canCancel: true,
-            maxAttempts,
-            queuePosition: await getQueuePosition(queue, input.taskId, state),
-            status: 'queued',
-            taskId: input.taskId,
-          };
-        }
-        const failure = downloadFailure(job.failedReason);
-        return {
-          attempt: getFinishedAttempt(job.attemptsMade, maxAttempts),
-          canCancel: false,
-          error: failure,
-          maxAttempts,
-          status: 'failed',
-          taskId: input.taskId,
-        };
-      }
-      if (state === 'active') {
-        const progress = job.progress as Partial<DownloadJobProgress>;
-        return {
-          attempt,
-          canCancel: !cancellation && progress.status !== 'merging',
-          downloadedBytes: Number(progress.downloadedBytes ?? 0),
-          maxAttempts,
-          progressPercent: Number(progress.progressPercent ?? 0),
-          status: progress.status === 'merging' ? 'merging' : 'downloading',
-          taskId: input.taskId,
-        };
-      }
-      const queuePosition = await getQueuePosition(queue, input.taskId, state);
-      return {
-        attempt,
-        canCancel: true,
-        maxAttempts,
-        queuePosition,
-        status: 'queued',
+      return createJobSnapshot({
+        cancellation: Boolean(cancellation),
+        downloadsDirectory: options.downloadsDirectory,
+        job,
+        now: input.now,
+        queue,
+        redis,
+        state,
         taskId: input.taskId,
-      };
+      });
     },
     start: async () => {
       await queue.setGlobalConcurrency(1);
       await queue.waitUntilReady();
       await reconcileExpiredAdmissions();
+      await reconcileFiles();
       reconciliationTimer = setInterval(() => {
         void reconcileExpiredAdmissions().catch(() => undefined);
       }, DOWNLOAD_ADMISSION_LEASE_MS);
       reconciliationTimer.unref();
+      if (options.downloadsDirectory) {
+        cleanupTimer = setInterval(
+          () => void reconcileFiles().catch(() => undefined),
+          options.cleanupIntervalMs ?? DEFAULT_FILE_CLEANUP_INTERVAL_MS,
+        );
+        cleanupTimer.unref();
+      }
     },
   };
 }
 
-function downloadFailure(
-  reason: string,
-): Extract<DownloadTaskSnapshot, { status: 'failed' }>['error'] {
-  switch (reason) {
-    case 'DOWNLOAD_FILE_TOO_LARGE':
-      return {
-        code: 'DOWNLOAD_FILE_TOO_LARGE',
-        message: '视频文件超过 500 MB，任务已终止。',
-      };
-    case 'DOWNLOAD_PROCESS_UNAVAILABLE':
-      return {
-        code: 'DOWNLOAD_PROCESS_UNAVAILABLE',
-        message: '下载服务暂时无法启动，请稍后重试。',
-      };
-    case 'DOWNLOAD_SERVER_ERROR':
-      return {
-        code: 'DOWNLOAD_SERVER_ERROR',
-        message: '服务器处理文件失败，请稍后重新创建任务。',
-      };
-    case 'DOWNLOAD_TIMEOUT':
-      return {
-        code: 'DOWNLOAD_TIMEOUT',
-        message: '下载任务运行超时，已终止。',
-      };
-    case 'DOWNLOAD_UPSTREAM_FAILURE':
-      return {
-        code: 'DOWNLOAD_UPSTREAM_FAILURE',
-        message: '上游视频下载失败，请稍后重新创建任务。',
-      };
-    default:
-      return {
-        code: 'DOWNLOAD_SERVER_ERROR',
-        message: '服务器处理文件失败，请稍后重新创建任务。',
-      };
+async function getAuthorizedReusedTask(
+  redis: Redis,
+  input: TaskAuthorizationInput,
+): Promise<ReusedTaskRecord | null> {
+  const task = await readReusedTask(redis, input.taskId);
+  if (
+    !task ||
+    task.clientIp !== input.clientIp ||
+    !taskTokensMatch(task.tokenHash, input.taskToken)
+  ) {
+    return null;
   }
+  return task;
+}
+
+function createAuthorizedDownload(artifact: ReusableArtifact): AuthorizedDownload {
+  return {
+    expiresAt: artifact.expiresAt,
+    fileName: artifact.fileName,
+    internalPath: `/protected-downloads/${artifact.storageTaskId}/video.mp4`,
+  };
 }
 
 async function waitForCancellationAck(redis: Redis, taskId: string): Promise<boolean> {
@@ -351,27 +452,16 @@ async function acknowledgeCancellation(redis: Redis, taskId: string): Promise<vo
   await redis.set(`${DOWNLOAD_CANCEL_ACK_KEY_PREFIX}${taskId}`, '1', 'EX', 60);
 }
 
-async function getQueuePosition(
-  queue: Queue<DownloadJobData, DownloadJobResult, 'download'>,
-  taskId: string,
-  state: string,
-): Promise<number> {
-  const waiting = await queue.getWaiting(0, -1);
-  if (state === 'delayed') {
-    const delayed = await queue.getDelayed(0, -1);
-    const delayedIndex = delayed.findIndex((job) => job.id === taskId);
-    return waiting.length + Math.max(1, delayedIndex + 1);
-  }
-  const waitingIndex = waiting.findIndex((job) => job.id === taskId);
-  return waitingIndex === -1 ? waiting.length + 1 : waitingIndex + 1;
-}
-
 interface CancellationRecord extends DownloadJobData {
   attemptsMade: number;
 }
 
 function cancellationKey(taskId: string): string {
   return `${DOWNLOAD_CANCEL_KEY_PREFIX}${taskId}`;
+}
+
+function ownerCancellationKey(taskId: string): string {
+  return `${DOWNLOAD_OWNER_CANCEL_KEY_PREFIX}${taskId}`;
 }
 
 function createCancellationRecord(data: DownloadJobData, attemptsMade: number): CancellationRecord {
@@ -382,7 +472,22 @@ async function getAuthorizedCancellation(
   redis: Redis,
   input: TaskAuthorizationInput,
 ): Promise<CancellationRecord | null> {
-  const raw = await redis.get(cancellationKey(input.taskId));
+  return getAuthorizedCancellationAtKey(redis, cancellationKey(input.taskId), input);
+}
+
+async function getAuthorizedOwnerCancellation(
+  redis: Redis,
+  input: TaskAuthorizationInput,
+): Promise<CancellationRecord | null> {
+  return getAuthorizedCancellationAtKey(redis, ownerCancellationKey(input.taskId), input);
+}
+
+async function getAuthorizedCancellationAtKey(
+  redis: Redis,
+  key: string,
+  input: TaskAuthorizationInput,
+): Promise<CancellationRecord | null> {
+  const raw = await redis.get(key);
   if (!raw) return null;
   try {
     const record = JSON.parse(raw) as CancellationRecord;
@@ -397,30 +502,6 @@ async function getAuthorizedCancellation(
   } catch {
     return null;
   }
-}
-
-function createCancelledSnapshot(job: {
-  attemptsMade: number;
-  data: DownloadJobData;
-  opts: { attempts?: number };
-}): DownloadTaskSnapshot {
-  const maxAttempts = job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS;
-  return {
-    attempt: getFinishedAttempt(job.attemptsMade, maxAttempts),
-    canCancel: false,
-    error: { code: 'TASK_CANCELLED', message: '任务已取消。' },
-    maxAttempts,
-    status: 'cancelled',
-    taskId: job.data.taskId,
-  };
-}
-
-function getAttempt(attemptsMade: number, maxAttempts: number): number {
-  return Math.min(maxAttempts, Math.max(1, attemptsMade + 1));
-}
-
-function getFinishedAttempt(attemptsMade: number, maxAttempts: number): number {
-  return Math.min(maxAttempts, Math.max(1, attemptsMade));
 }
 
 export function hashTaskToken(token: string): string {

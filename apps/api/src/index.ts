@@ -22,7 +22,11 @@ const redis = new Redis(redisUrl, {
   connectTimeout: 2_000,
   maxRetriesPerRequest: 1,
 });
-const downloadTasks = createBullDownloadTaskService(redis);
+const externalServices = createProductionExternalServices();
+const downloadTasks = createBullDownloadTaskService(redis, {
+  downloadsDirectory,
+  now: externalServices.now,
+});
 const app = buildApp({
   checkReadiness: createReadinessCheck({
     downloadsDirectory,
@@ -30,7 +34,7 @@ const app = buildApp({
     heartbeatMaxAgeMs,
     redis,
   }),
-  externalServices: createProductionExternalServices(),
+  externalServices,
   downloadTasks,
   logger: true,
   previewProtection: createRedisPreviewProtectionStore(redis),

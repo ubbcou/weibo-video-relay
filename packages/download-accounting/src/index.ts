@@ -31,7 +31,12 @@ export interface ReusableArtifact {
 export type AdmissionFailure = 'daily' | 'global_bytes' | 'global_queue' | 'ip_queue' | 'minute';
 
 export type AdmissionDecision =
-  | { allowed: true; artifact?: ReusableArtifact; quota: DownloadQuota }
+  | {
+      allowed: true;
+      artifact?: ReusableArtifact;
+      quota: DownloadQuota;
+      reuseSourceTaskId?: string;
+    }
   | {
       allowed: false;
       limit: AdmissionFailure;
@@ -51,11 +56,15 @@ export interface DownloadAccountingStore {
   commitAdmission(taskId: string): Promise<void>;
   getExpiredAdmissions(now: number, limit: number): Promise<string[]>;
   getQuota(clientIp: string, now: number): Promise<DownloadQuota>;
+  invalidateArtifact(cacheKey: string, storageTaskId: string): Promise<void>;
   markActive(taskId: string): Promise<void>;
+  prepareSourceCancellation(cacheKey: string, taskId: string): Promise<boolean>;
+  releaseReuseFollower(sourceTaskId: string, taskId: string): Promise<void>;
   rollbackAdmission(taskId: string): Promise<void>;
   settleCancelled(taskId: string): Promise<void>;
   settleCompleted(taskId: string, artifact: ReusableArtifact): Promise<void>;
   settleFailed(taskId: string): Promise<void>;
+  settleReused(taskId: string): Promise<void>;
 }
 
 interface RedisLike {
@@ -81,7 +90,10 @@ if artifactRaw then
     artifactRaw = false
   end
 end
-local reservation = artifact and 0 or tonumber(ARGV[6])
+local reuseSourceTaskId = ''
+if not artifact then reuseSourceTaskId = redis.call('GET', KEYS[11]) or '' end
+local reused = artifact or reuseSourceTaskId ~= ''
+local reservation = reused and 0 or tonumber(ARGV[6])
 local rejection = 0
 if minute >= tonumber(ARGV[1]) then rejection = 1
 elseif daily >= tonumber(ARGV[2]) then rejection = 2
@@ -105,6 +117,13 @@ redis.call('ZADD', KEYS[5], ARGV[7], ARGV[9])
 redis.call('ZADD', KEYS[8], ARGV[7], ARGV[9])
 redis.call('ZADD', KEYS[9], ARGV[7], ARGV[9])
 redis.call('ZADD', KEYS[10], ARGV[13], ARGV[9])
+if not reused then redis.call('SET', KEYS[11], ARGV[9], 'EX', ARGV[10]) end
+local followerKey = ''
+if reuseSourceTaskId ~= '' then
+  followerKey = ARGV[14] .. reuseSourceTaskId
+  redis.call('SADD', followerKey, ARGV[9])
+  redis.call('EXPIRE', followerKey, ARGV[10])
+end
 redis.call('HSET', KEYS[6],
   'state', 'pending',
   'minuteKey', KEYS[1],
@@ -116,10 +135,12 @@ redis.call('HSET', KEYS[6],
   'ipOutstandingKey', KEYS[9],
   'pendingAdmissionsKey', KEYS[10],
   'artifactKey', KEYS[7],
+  'generationKey', KEYS[11],
+  'followerKey', followerKey,
   'reservation', reservation,
-  'cacheHit', artifact and 1 or 0)
+  'cacheHit', reused and 1 or 0)
 redis.call('EXPIRE', KEYS[6], ARGV[10])
-return {1, 0, minute, daily, globalQueued + 1, globalBytes, globalOutstanding + 1, artifactRaw or ''}
+return {1, 0, minute, daily, globalQueued + 1, globalBytes, globalOutstanding + 1, artifactRaw or '', reuseSourceTaskId}
 `;
 
 const READ_QUOTA_SCRIPT = `
@@ -142,6 +163,8 @@ local ipQueuedKey = redis.call('HGET', KEYS[1], 'ipQueuedKey')
 local globalOutstandingKey = redis.call('HGET', KEYS[1], 'globalOutstandingKey')
 local ipOutstandingKey = redis.call('HGET', KEYS[1], 'ipOutstandingKey')
 local pendingAdmissionsKey = redis.call('HGET', KEYS[1], 'pendingAdmissionsKey')
+local generationKey = redis.call('HGET', KEYS[1], 'generationKey')
+local followerKey = redis.call('HGET', KEYS[1], 'followerKey')
 local reservation = tonumber(redis.call('HGET', KEYS[1], 'reservation') or '0')
 local function decrement(key, amount)
   local current = tonumber(redis.call('GET', key) or '0')
@@ -155,6 +178,8 @@ redis.call('ZREM', ipQueuedKey, ARGV[1])
 redis.call('ZREM', globalOutstandingKey, ARGV[1])
 redis.call('ZREM', ipOutstandingKey, ARGV[1])
 redis.call('ZREM', pendingAdmissionsKey, ARGV[1])
+if generationKey and redis.call('GET', generationKey) == ARGV[1] then redis.call('DEL', generationKey) end
+if followerKey and followerKey ~= '' then redis.call('SREM', followerKey, ARGV[1]) end
 redis.call('DEL', KEYS[1])
 return 1
 `;
@@ -194,6 +219,7 @@ local ipOutstandingKey = redis.call('HGET', KEYS[1], 'ipOutstandingKey')
 local pendingAdmissionsKey = redis.call('HGET', KEYS[1], 'pendingAdmissionsKey')
 local bytesKey = redis.call('HGET', KEYS[1], 'bytesKey')
 local artifactKey = redis.call('HGET', KEYS[1], 'artifactKey')
+local generationKey = redis.call('HGET', KEYS[1], 'generationKey')
 local reservation = tonumber(redis.call('HGET', KEYS[1], 'reservation') or '0')
 local cacheHit = tonumber(redis.call('HGET', KEYS[1], 'cacheHit') or '0')
 redis.call('ZREM', globalQueuedKey, ARGV[1])
@@ -209,8 +235,31 @@ if cacheHit == 0 then
     redis.call('SET', artifactKey, ARGV[4], 'PX', ARGV[5])
   end
 end
+if generationKey and redis.call('GET', generationKey) == ARGV[1] then redis.call('DEL', generationKey) end
 redis.call('HSET', KEYS[1], 'state', 'settled')
 return 1
+`;
+
+const PREPARE_SOURCE_CANCELLATION_SCRIPT = `
+local hasFollowers = redis.call('SCARD', KEYS[2]) > 0
+if redis.call('GET', KEYS[1]) == ARGV[1] and not hasFollowers then
+  redis.call('DEL', KEYS[1])
+end
+return hasFollowers and 1 or 0
+`;
+
+const RELEASE_REUSE_FOLLOWER_SCRIPT = `
+return redis.call('SREM', KEYS[1], ARGV[1])
+`;
+
+const INVALIDATE_ARTIFACT_SCRIPT = `
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 0 end
+local ok, artifact = pcall(cjson.decode, raw)
+if not ok or artifact.storageTaskId == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
 `;
 
 export function createRedisDownloadAccountingStore(
@@ -220,6 +269,8 @@ export function createRedisDownloadAccountingStore(
   const hashed = (value: string) => createHash('sha256').update(value).digest('hex');
   const taskKey = (taskId: string) => `${prefix}:task:${taskId}`;
   const artifactKey = (cacheKey: string) => `${prefix}:artifact:${hashed(cacheKey)}`;
+  const generationKey = (cacheKey: string) => `${prefix}:generation:${hashed(cacheKey)}`;
+  const followersKey = (taskId: string) => `${prefix}:followers:${taskId}`;
   const pendingAdmissionsKey = `${prefix}:admissions:pending`;
 
   return {
@@ -233,6 +284,8 @@ export function createRedisDownloadAccountingStore(
         dailyKey: `${prefix}:quota:daily:${clientKey}:${window.day}`,
         globalOutstandingKey: `${prefix}:outstanding:global`,
         globalQueuedKey: `${prefix}:queued:global`,
+        generationKey: generationKey(input.cacheKey),
+        reuseFollowersKeyPrefix: `${prefix}:followers:`,
         ipOutstandingKey: `${prefix}:outstanding:ip:${clientKey}`,
         ipQueuedKey: `${prefix}:queued:ip:${clientKey}`,
         minuteKey: `${prefix}:quota:minute:${clientKey}:${window.minute}`,
@@ -260,7 +313,10 @@ export function createRedisDownloadAccountingStore(
       );
       if (result.allowed) {
         const artifact = parseArtifact(result.artifactRaw);
-        return artifact ? { allowed: true, artifact, quota } : { allowed: true, quota };
+        if (artifact) return { allowed: true, artifact, quota };
+        return result.reuseSourceTaskId
+          ? { allowed: true, quota, reuseSourceTaskId: result.reuseSourceTaskId }
+          : { allowed: true, quota };
       }
       const limit = rejectionToLimit(result.rejection);
       return {
@@ -299,8 +355,24 @@ export function createRedisDownloadAccountingStore(
         window.resetsAt,
       );
     },
+    async invalidateArtifact(cacheKey, storageTaskId) {
+      await redis.eval(INVALIDATE_ARTIFACT_SCRIPT, 1, artifactKey(cacheKey), storageTaskId);
+    },
     async markActive(taskId) {
       await redis.eval(MARK_ACTIVE_SCRIPT, 1, taskKey(taskId), taskId);
+    },
+    async prepareSourceCancellation(cacheKey, taskId) {
+      const raw = await redis.eval(
+        PREPARE_SOURCE_CANCELLATION_SCRIPT,
+        2,
+        generationKey(cacheKey),
+        followersKey(taskId),
+        taskId,
+      );
+      return Number(raw) === 1;
+    },
+    async releaseReuseFollower(sourceTaskId, taskId) {
+      await redis.eval(RELEASE_REUSE_FOLLOWER_SCRIPT, 1, followersKey(sourceTaskId), taskId);
     },
     async rollbackAdmission(taskId) {
       await redis.eval(ROLLBACK_SCRIPT, 1, taskKey(taskId), taskId);
@@ -314,11 +386,14 @@ export function createRedisDownloadAccountingStore(
     async settleFailed(taskId) {
       await settle(taskId, 'failed');
     },
+    async settleReused(taskId) {
+      await settle(taskId, 'reused');
+    },
   };
 
   async function settle(
     taskId: string,
-    status: 'cancelled' | 'completed' | 'failed',
+    status: 'cancelled' | 'completed' | 'failed' | 'reused',
     artifact?: ReusableArtifact,
   ): Promise<void> {
     const ttlMs = artifact ? Math.max(0, artifact.expiresAt - Date.now()) : 0;
@@ -341,6 +416,7 @@ function createAdmissionCommand(input: {
   dailyKey: string;
   globalOutstandingKey: string;
   globalQueuedKey: string;
+  generationKey: string;
   ipOutstandingKey: string;
   ipQueuedKey: string;
   minuteKey: string;
@@ -348,6 +424,7 @@ function createAdmissionCommand(input: {
   pendingAdmissionsKey: string;
   pendingExpiresAt: number;
   reservation: number;
+  reuseFollowersKeyPrefix: string;
   taskId: string;
   taskKey: string;
 }): { arguments: Array<number | string>; keys: string[] } {
@@ -363,6 +440,7 @@ function createAdmissionCommand(input: {
       input.globalOutstandingKey,
       input.ipOutstandingKey,
       input.pendingAdmissionsKey,
+      input.generationKey,
     ],
     arguments: [
       DOWNLOAD_MINUTE_LIMIT,
@@ -378,6 +456,7 @@ function createAdmissionCommand(input: {
       DOWNLOAD_IP_OUTSTANDING_LIMIT,
       DOWNLOAD_GLOBAL_OUTSTANDING_LIMIT,
       input.pendingExpiresAt,
+      input.reuseFollowersKeyPrefix,
     ],
   };
 }
@@ -395,6 +474,7 @@ function decodeAdmissionResult(raw: unknown): {
   globalQueued: number;
   minuteCount: number;
   rejection: number;
+  reuseSourceTaskId: string;
 } {
   const values = rawValues(raw);
   return {
@@ -406,6 +486,7 @@ function decodeAdmissionResult(raw: unknown): {
     globalBytes: Number(values[5] ?? 0),
     globalOutstanding: Number(values[6] ?? 0),
     artifactRaw: values[7],
+    reuseSourceTaskId: typeof values[8] === 'string' ? values[8] : '',
   };
 }
 

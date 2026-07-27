@@ -150,7 +150,13 @@ describe('download usage quotas', () => {
   it('atomically limits each IP to two queued tasks and the global queue to fifty', async () => {
     const now = Date.now();
     const harness = await createHttpHarness({
-      externalServices: createSuccessfulExternalServices({ now: vi.fn(() => now) }),
+      externalServices: createSuccessfulExternalServices({
+        inspectVideo: vi.fn(async ({ url }) => ({
+          ...createSuccessfulVideoInspection(),
+          videoId: url.pathname.split(':').at(-1) ?? url.href,
+        })),
+        now: vi.fn(() => now),
+      }),
       workerEnvironment: {
         FAKE_DOWNLOAD_HANG: '1',
         FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
@@ -161,24 +167,49 @@ describe('download usage quotas', () => {
     const secondApi = await harness.createApi(
       createSuccessfulExternalServices({ now: vi.fn(() => now) }),
     );
-    const previewToken = await createPreviewToken(harness, '203.0.113.61');
+    const previewToken = await createPreviewToken(
+      harness,
+      '203.0.113.61',
+      'https://weibo.com/tv/show/1034:active',
+    );
 
     const active = await createTask(harness, previewToken, '203.0.113.61');
     expect(active.statusCode).toBe(201);
     await waitForTaskStatus(harness, active.json(), '203.0.113.61', 'downloading');
 
-    expect((await createTask(harness, previewToken, '203.0.113.61')).statusCode).toBe(201);
-    expect((await createTask(harness, previewToken, '203.0.113.61')).statusCode).toBe(201);
-    const ipLimited = await createTask(harness, previewToken, '203.0.113.61');
+    for (const videoId of ['queued-one', 'queued-two']) {
+      const queuedPreview = await createPreviewToken(
+        harness,
+        '203.0.113.61',
+        `https://weibo.com/tv/show/1034:${videoId}`,
+      );
+      expect((await createTask(harness, queuedPreview, '203.0.113.61')).statusCode).toBe(201);
+    }
+    const limitedPreview = await createPreviewToken(
+      harness,
+      '203.0.113.61',
+      'https://weibo.com/tv/show/1034:limited',
+    );
+    const ipLimited = await createTask(harness, limitedPreview, '203.0.113.61');
     expect(ipLimited.statusCode).toBe(429);
     expect(ipLimited.headers['retry-after']).toBe('2');
     expect(ipLimited.json()).toMatchObject({ error: { code: 'TASK_IP_QUEUE_LIMIT' } });
 
-    const competitors = Array.from({ length: 49 }, (_, index) => {
+    const competitorPreviews: string[] = [];
+    for (let index = 0; index < 49; index += 1) {
+      competitorPreviews.push(
+        await createPreviewToken(
+          harness,
+          `198.51.100.${index + 1}`,
+          `https://weibo.com/tv/show/1034:competitor-${index + 1}`,
+        ),
+      );
+    }
+    const competitors = competitorPreviews.map((competitorPreview, index) => {
       const app = index % 2 === 0 ? harness.app : secondApi;
       return app.inject({
         method: 'POST',
-        payload: { previewToken },
+        payload: { previewToken: competitorPreview },
         remoteAddress: `198.51.100.${index + 1}`,
         url: '/api/tasks',
       });
@@ -270,7 +301,13 @@ describe('download usage quotas', () => {
     });
 
     const cancelledHarness = await createHttpHarness({
-      externalServices: createSuccessfulExternalServices({ now: vi.fn(() => now) }),
+      externalServices: createSuccessfulExternalServices({
+        inspectVideo: vi.fn(async ({ url }) => ({
+          ...createSuccessfulVideoInspection(),
+          videoId: url.href.includes('queued') ? 'queued-video' : 'active-video',
+        })),
+        now: vi.fn(() => now),
+      }),
       workerEnvironment: {
         FAKE_DOWNLOAD_HANG: '1',
         FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
@@ -283,7 +320,12 @@ describe('download usage quotas', () => {
     const previewToken = await createPreviewToken(cancelledHarness, activeIp);
     const active = await createTask(cancelledHarness, previewToken, activeIp);
     await waitForTaskStatus(cancelledHarness, active.json(), activeIp, 'downloading');
-    const queued = await createTask(cancelledHarness, previewToken, queuedIp);
+    const queuedPreview = await createPreviewToken(
+      cancelledHarness,
+      queuedIp,
+      'https://weibo.com/tv/show/1034:queued',
+    );
+    const queued = await createTask(cancelledHarness, queuedPreview, queuedIp);
     expect((await getQuota(cancelledHarness, queuedIp)).globalBytesRemaining).toBe(
       10 * 1024 ** 3 - 240 * 1024 ** 2,
     );
@@ -347,10 +389,15 @@ describe('download usage quotas', () => {
       },
     });
     harnesses.push(harness);
-    const previewToken = await createPreviewToken(harness, '192.0.2.1');
     const tasks = [];
     for (let index = 0; index < 20; index += 1) {
-      const response = await createTask(harness, previewToken, `192.0.2.${index + 1}`);
+      const clientIp = `192.0.2.${index + 1}`;
+      const previewToken = await createPreviewToken(
+        harness,
+        clientIp,
+        `https://weibo.com/tv/show/1034:unknown-${index + 1}`,
+      );
+      const response = await createTask(harness, previewToken, clientIp);
       expect(response.statusCode).toBe(201);
       tasks.push(response.json() as { taskId: string; taskToken: string });
       if (index === 0) {
@@ -358,7 +405,12 @@ describe('download usage quotas', () => {
       }
     }
 
-    const exhausted = await createTask(harness, previewToken, '192.0.2.30');
+    const exhaustedPreview = await createPreviewToken(
+      harness,
+      '192.0.2.30',
+      'https://weibo.com/tv/show/1034:unknown-exhausted',
+    );
+    const exhausted = await createTask(harness, exhaustedPreview, '192.0.2.30');
     expect(exhausted.statusCode).toBe(503);
     expect(exhausted.json()).toMatchObject({
       error: { code: 'DOWNLOAD_GLOBAL_BYTES_LIMIT' },
@@ -371,7 +423,11 @@ describe('download usage quotas', () => {
       globalBytesRemaining: 10 * 1024 ** 3,
       minuteRemaining: 5,
     });
-    const nextDayPreviewToken = await createPreviewToken(harness, '192.0.2.30');
+    const nextDayPreviewToken = await createPreviewToken(
+      harness,
+      '192.0.2.30',
+      'https://weibo.com/tv/show/1034:unknown-next-day',
+    );
     const nextDay = await createTask(harness, nextDayPreviewToken, '192.0.2.30');
     expect(nextDay.statusCode).toBe(201);
     expect((await getQuota(harness, '192.0.2.30')).globalBytesRemaining).toBe(
@@ -384,8 +440,8 @@ describe('download usage quotas', () => {
     );
   });
 
-  it('does not complete a cache reuse task after its source artifact expires in the queue', async () => {
-    const now = Date.now();
+  it('marks a reused task expired when its source artifact expires', async () => {
+    let now = Date.now();
     const harness = await createHttpHarness({
       externalServices: createSuccessfulExternalServices({
         inspectVideo: vi.fn(async ({ url }) => ({
@@ -429,7 +485,7 @@ describe('download usage quotas', () => {
       await redis.set(
         artifactKey,
         JSON.stringify({
-          expiresAt: Date.now() + 100,
+          expiresAt: now + 100,
           fileName: '测试视频.mp4',
           fileSize: firstCompleted.json().fileSize,
           storageTaskId: first.json().taskId,
@@ -440,9 +496,9 @@ describe('download usage quotas', () => {
       const reusedIp = '203.0.113.69';
       const reused = await createTask(harness, firstPreview, reusedIp);
       expect(reused.statusCode).toBe(201);
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      const failed = await waitForTaskStatusResponse(harness, reused.json(), reusedIp, 'failed');
-      expect(failed.json()).toMatchObject({ error: { code: 'DOWNLOAD_SERVER_ERROR' } });
+      now += 100;
+      const expired = await waitForTaskStatusResponse(harness, reused.json(), reusedIp, 'expired');
+      expect(expired.json()).toMatchObject({ expiresInSeconds: 0, status: 'expired' });
       expect((await getQuota(harness, reusedIp)).dailyRemaining).toBe(4);
     } finally {
       redis.disconnect();
@@ -482,11 +538,12 @@ async function createQuotaHarness(now: () => number): Promise<HttpHarness> {
 
 function createUnknownSizeExternalServices(now: () => number) {
   return createSuccessfulExternalServices({
-    inspectVideo: vi.fn(async () => {
+    inspectVideo: vi.fn(async ({ url }) => {
       const inspection = createSuccessfulVideoInspection();
       return {
         ...inspection,
         formats: inspection.formats.map((format) => ({ ...format, estimatedBytes: null })),
+        videoId: url.pathname.split(':').at(-1) ?? url.href,
       };
     }),
     now: vi.fn(now),

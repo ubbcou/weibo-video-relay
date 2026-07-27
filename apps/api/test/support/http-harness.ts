@@ -24,6 +24,7 @@ const execFileAsync = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 
 export interface HttpHarnessOptions {
+  cleanupIntervalMs?: number;
   createDownloadAccounting?: (redis: Redis) => DownloadAccountingStore;
   externalServices: ExternalServices;
   workerEnvironment?: Readonly<Record<string, string>>;
@@ -203,11 +204,12 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
           redis: client,
         }),
         externalServices,
-        downloadTasks: createBullDownloadTaskService(
-          client,
-          undefined,
-          options.createDownloadAccounting?.(client),
-        ),
+        downloadTasks: createBullDownloadTaskService(client, {
+          accounting: options.createDownloadAccounting?.(client),
+          cleanupIntervalMs: options.cleanupIntervalMs,
+          downloadsDirectory,
+          now: externalServices.now,
+        }),
         previewProtection: createRedisPreviewProtectionStore(client),
         previewTokenSecret: 'test-preview-token-secret',
       });
@@ -236,11 +238,12 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
         redis,
       }),
       externalServices: options.externalServices,
-      downloadTasks: createBullDownloadTaskService(
-        redis,
-        undefined,
-        options.createDownloadAccounting?.(redis),
-      ),
+      downloadTasks: createBullDownloadTaskService(redis, {
+        accounting: options.createDownloadAccounting?.(redis),
+        cleanupIntervalMs: options.cleanupIntervalMs,
+        downloadsDirectory,
+        now: options.externalServices.now,
+      }),
       previewProtection: createRedisPreviewProtectionStore(redis),
       previewTokenSecret: 'test-preview-token-secret',
     });

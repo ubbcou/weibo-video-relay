@@ -542,6 +542,10 @@ function TrackedTask({
           return;
         }
         if (!response.ok || !('status' in result)) throw new Error('Task poll failed');
+        if (result.status === 'expired') {
+          onForget();
+          return;
+        }
         setTask(result);
         setConsecutiveFailures(0);
       } catch (error) {
@@ -558,7 +562,7 @@ function TrackedTask({
 
   useEffect(() => {
     if (task?.status !== 'completed') return;
-    const remainingMs = Date.parse(task.expiresAt) - Date.now();
+    const remainingMs = task.expiresInSeconds * 1_000;
     if (remainingMs <= 0) {
       onForget();
       return;
@@ -656,6 +660,13 @@ function TaskStatusView({
           type={task.status === 'cancelled' ? 'info' : 'error'}
         />
       );
+    case 'expired':
+      return (
+        <div className="task-message">
+          <strong>下载文件已过期</strong>
+          <span>文件已按计划清理，请重新创建任务。</span>
+        </div>
+      );
     case 'queued':
       return (
         <ProcessingTaskMessage
@@ -748,7 +759,7 @@ function ProcessingTaskMessage({
 }
 
 function isTerminalTask(task: DownloadTaskResponse): boolean {
-  return ['completed', 'failed', 'cancelled'].includes(task.status);
+  return ['completed', 'failed', 'cancelled', 'expired'].includes(task.status);
 }
 
 function readStoredTasks(): StoredTask[] {

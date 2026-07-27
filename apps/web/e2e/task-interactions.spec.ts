@@ -188,6 +188,83 @@ test('页面跨过上海零点时会清除昨日任务和 Token', async ({ page 
     .not.toContain('midnight-secret-token');
 });
 
+test('刷新恢复时会同步服务端过期状态并删除本地 Token', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.localStorage.setItem(
+      'ifnet:weibo-download-tasks:v1',
+      JSON.stringify([
+        {
+          createdAt: Date.now(),
+          taskId: 'expired-task',
+          taskToken: 'expired-secret-token',
+          title: '已过期测试视频',
+          videoId: 'expired-video',
+        },
+      ]),
+    );
+  });
+  await page.route('**/api/tasks/expired-task', async (route) => {
+    await route.fulfill({
+      json: {
+        attempt: 1,
+        canCancel: false,
+        expiresAt: new Date(Date.now() - 1).toISOString(),
+        expiresInSeconds: 0,
+        maxAttempts: 3,
+        status: 'expired',
+        taskId: 'expired-task',
+      },
+    });
+  });
+
+  await page.goto('/');
+  await expect
+    .poll(() => page.evaluate(() => window.localStorage.getItem('ifnet:weibo-download-tasks:v1')))
+    .not.toContain('expired-secret-token');
+  await expect(page.getByRole('heading', { name: '已过期测试视频' })).toHaveCount(0);
+});
+
+test('完成任务按服务端剩余秒数清理，不受浏览器时钟偏差影响', async ({ page }) => {
+  await page.clock.install({ time: new Date('2036-07-27T00:00:00.000Z') });
+  await page.addInitScript(() => {
+    window.localStorage.setItem(
+      'ifnet:weibo-download-tasks:v1',
+      JSON.stringify([
+        {
+          createdAt: Date.now(),
+          taskId: 'clock-skew-task',
+          taskToken: 'clock-skew-secret-token',
+          title: '时钟偏差测试视频',
+          videoId: 'clock-skew-video',
+        },
+      ]),
+    );
+  });
+  await page.route('**/api/tasks/clock-skew-task', async (route) => {
+    await route.fulfill({
+      json: {
+        attempt: 1,
+        canCancel: false,
+        downloadUrl: '/api/tasks/clock-skew-task/download',
+        expiresAt: '2026-07-27T00:00:00.000Z',
+        expiresInSeconds: 1,
+        fileSize: 20,
+        maxAttempts: 3,
+        status: 'completed',
+        taskId: 'clock-skew-task',
+      },
+    });
+  });
+
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: '时钟偏差测试视频' })).toBeVisible();
+  await page.clock.fastForward(1_100);
+  await expect(page.getByRole('heading', { name: '时钟偏差测试视频' })).toHaveCount(0);
+  await expect
+    .poll(() => page.evaluate(() => window.localStorage.getItem('ifnet:weibo-download-tasks:v1')))
+    .not.toContain('clock-skew-secret-token');
+});
+
 async function routePreviewAndCreation(page: Page, taskId: string): Promise<void> {
   await page.route('**/api/previews', async (route) => {
     await route.fulfill({ json: preview });

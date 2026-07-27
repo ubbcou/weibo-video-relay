@@ -93,7 +93,11 @@ describe('download resource limits', () => {
     harnesses.push(harness);
 
     const first = await createTaskFromPreview(harness, '203.0.113.71');
-    const second = await createTaskFromPreview(harness, '203.0.113.71');
+    const second = await createTaskFromPreview(
+      harness,
+      '203.0.113.71',
+      'https://weibo.com/tv/show/1034:worker-release',
+    );
     const descendantPid = Number(await waitForFile(descendantPidFile));
 
     try {
@@ -225,11 +229,12 @@ describe('download resource limits', () => {
 
 function createUnknownSizeExternalServices() {
   return createSuccessfulExternalServices({
-    inspectVideo: vi.fn(async () => {
+    inspectVideo: vi.fn(async ({ url }) => {
       const inspection = createSuccessfulVideoInspection();
       return {
         ...inspection,
         formats: inspection.formats.map((format) => ({ ...format, estimatedBytes: null })),
+        videoId: url.pathname.split(':').at(-1) ?? url.href,
       };
     }),
   });
@@ -238,10 +243,11 @@ function createUnknownSizeExternalServices() {
 async function createTaskFromPreview(
   harness: HttpHarness,
   remoteAddress: string,
+  url = 'https://weibo.com/tv/show/1034:5054085358092320',
 ): Promise<CreatedTask> {
   const preview = await harness.app.inject({
     method: 'POST',
-    payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+    payload: { url },
     remoteAddress,
     url: '/api/previews',
   });
