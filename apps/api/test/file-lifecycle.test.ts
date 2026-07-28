@@ -34,7 +34,7 @@ describe('download file lifecycle', () => {
     } as unknown as DownloadQueue;
 
     await reconcileDownloadFiles({
-      accounting: { invalidateArtifact: vi.fn() },
+      accounting: { invalidateArtifact: vi.fn(), releaseStorage: vi.fn() },
       downloadsDirectory,
       now: Date.now(),
       queue,

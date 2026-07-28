@@ -2,11 +2,13 @@ import { expect, test, type Page } from '@playwright/test';
 
 const resetsAt = '2026-07-27T16:00:00.000Z';
 const availableQuota = {
+  availability: 'available',
   dailyRemaining: 5,
   globalBytesRemaining: 9 * 1024 ** 3,
   globalQueueRemaining: 47,
   minuteRemaining: 5,
   resetsAt,
+  storageBytesRemaining: 8 * 1024 ** 3,
 };
 const preview = {
   canCreateTask: true,
@@ -31,6 +33,7 @@ test('页面用用户可理解的文案展示解析与下载可用情况', async
   await expect(page.getByText('今天还可生成 5 次')).toBeVisible();
   await expect(page.getByText('当前还可排队 47 个任务')).toBeVisible();
   await expect(page.getByText('今天全站还可生成 9 GB')).toBeVisible();
+  await expect(page.getByText('下载存储还可用 8 GB')).toBeVisible();
   await expect(page.getByText('下次恢复 07/28 00:00')).toHaveCount(1);
 
   await page.getByLabel('微博视频链接').fill('https://weibo.com/tv/show/1034:test');
@@ -69,6 +72,24 @@ test('全局生成余量不足时仍允许提交可能命中缓存的任务', as
   await page.getByRole('button', { name: '安全解析' }).click();
 
   await expect(page.getByRole('button', { name: '生成下载文件' })).toBeEnabled();
+});
+
+test('磁盘压力降级时明确提示并暂停创建入口', async ({ page }) => {
+  await page.route('**/api/tasks/quota', async (route) => {
+    await route.fulfill({
+      json: { ...availableQuota, availability: 'disk_pressure' },
+    });
+  });
+  await page.route('**/api/previews', async (route) => {
+    await route.fulfill({ json: preview });
+  });
+
+  await page.goto('/');
+  await page.getByLabel('微博视频链接').fill('https://weibo.com/tv/show/1034:test');
+  await page.getByRole('button', { name: '安全解析' }).click();
+
+  await expect(page.getByText('服务器磁盘压力较高，新任务暂不可用，请稍后重试。')).toBeVisible();
+  await expect(page.getByRole('button', { name: '磁盘压力较高，请稍后重试' })).toBeDisabled();
 });
 
 test('任务进入终态后会刷新下载额度', async ({ page }) => {
@@ -138,6 +159,18 @@ for (const scenario of [
     quota: { ...availableQuota, globalBytesRemaining: 0 },
     status: 503,
   },
+  {
+    code: 'DOWNLOAD_DISK_PRESSURE',
+    message: '服务器磁盘压力较高，暂不接受新任务，请稍后重试。',
+    quota: { ...availableQuota, availability: 'disk_pressure' },
+    status: 503,
+  },
+  {
+    code: 'DOWNLOAD_STORAGE_FULL',
+    message: '下载文件存储空间暂时不足，请等待文件清理后重试。',
+    quota: { ...availableQuota, availability: 'storage_full', storageBytesRemaining: 0 },
+    status: 503,
+  },
 ] as const) {
   test(`页面明确区分 ${scenario.code} 创建失败`, async ({ page }) => {
     await routeQuotaAndPreview(page);
@@ -162,8 +195,14 @@ for (const scenario of [
       await expect(page.getByText('今天还可生成 0 次')).toBeVisible();
     } else if (scenario.code === 'DOWNLOAD_QUEUE_FULL') {
       await expect(page.getByText('当前还可排队 0 个任务')).toBeVisible();
-    } else {
+    } else if (scenario.code === 'DOWNLOAD_GLOBAL_BYTES_LIMIT') {
       await expect(page.getByText('今天全站还可生成 0 B')).toBeVisible();
+    } else if (scenario.code === 'DOWNLOAD_DISK_PRESSURE') {
+      await expect(
+        page.getByText('服务器磁盘压力较高，新任务暂不可用，请稍后重试。'),
+      ).toBeVisible();
+    } else {
+      await expect(page.getByText('下载存储空间不足，请等待过期文件清理后重试。')).toBeVisible();
     }
   });
 }

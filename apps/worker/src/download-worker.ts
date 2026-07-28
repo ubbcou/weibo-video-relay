@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdir, readdir, rm, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-import { Queue, UnrecoverableError, Worker, type Job } from 'bullmq';
+import { Queue, UnrecoverableError, WaitingError, Worker, type Job } from 'bullmq';
 import type { Redis } from 'ioredis';
 
 import {
@@ -17,10 +17,15 @@ import {
   createRedisDownloadAccountingStore,
   type DownloadAccountingStore,
 } from '@ifnet/download-accounting';
+import {
+  createStoragePressureInspector,
+  type StoragePressureInspector,
+} from '@ifnet/download-accounting/storage-pressure';
 
 const FILE_RETENTION_MS = 30 * 60 * 1_000;
 const DEFAULT_TASK_TIMEOUT_MS = 15 * 60 * 1_000;
 const RESOURCE_CHECK_INTERVAL_MS = 50;
+const DEFAULT_PRESSURE_CHECK_INTERVAL_MS = 5_000;
 const TASK_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export interface DownloadWorkerOptions {
@@ -29,9 +34,11 @@ export interface DownloadWorkerOptions {
   ffmpegPath: string;
   lockDurationMs?: number;
   maxStalledCount?: number;
+  pressureCheckIntervalMs?: number;
   queueName: string;
   redis: Redis;
   stalledIntervalMs?: number;
+  storagePressure?: StoragePressureInspector;
   taskTimeoutMs?: number;
   ytDlpPath: string;
 }
@@ -43,10 +50,23 @@ export async function createDownloadWorker(options: DownloadWorkerOptions): Prom
     connection: options.redis,
   });
   const accounting = options.accounting ?? createRedisDownloadAccountingStore(options.redis);
+  const inspectStoragePressure =
+    options.storagePressure ?? createStoragePressureInspector(options.downloadsDirectory);
+  const initialPressure = await inspectStoragePressure();
+  const pressureCheckIntervalMs =
+    options.pressureCheckIntervalMs ?? DEFAULT_PRESSURE_CHECK_INTERVAL_MS;
   await queue.setGlobalConcurrency(1);
   const worker = new Worker<DownloadJobData, DownloadJobResult, 'download'>(
     options.queueName,
-    (job) => processDownload(job, { ...options, accounting }),
+    async (job, token) => {
+      const pressure = await inspectStoragePressure();
+      if (pressure.level === 'paused') {
+        await job.moveToWait(token);
+        await worker.pause(true);
+        throw new WaitingError();
+      }
+      return processDownload(job, { ...options, accounting });
+    },
     {
       concurrency: 1,
       connection: options.redis,
@@ -57,6 +77,7 @@ export async function createDownloadWorker(options: DownloadWorkerOptions): Prom
       ...(options.stalledIntervalMs === undefined
         ? {}
         : { stalledInterval: options.stalledIntervalMs }),
+      autorun: false,
     },
   );
   worker.on('error', (error) => {
@@ -81,9 +102,37 @@ export async function createDownloadWorker(options: DownloadWorkerOptions): Prom
     });
   });
   await worker.waitUntilReady();
+  if (initialPressure.level === 'paused') await worker.pause(true);
+  else worker.resume();
+  let pressureCheck: Promise<void> | undefined;
+  const monitorPressure = (): Promise<void> => {
+    if (pressureCheck) return pressureCheck;
+    pressureCheck = (async () => {
+      const pressure = await inspectStoragePressure();
+      const shouldPause = pressure.level === 'paused';
+      if (shouldPause && !worker.isPaused()) {
+        await worker.pause();
+      } else if (!shouldPause && (worker.isPaused() || !worker.isRunning())) {
+        worker.resume();
+      }
+    })().finally(() => {
+      pressureCheck = undefined;
+    });
+    return pressureCheck;
+  };
+  const pressureTimer = setInterval(
+    () =>
+      void monitorPressure().catch((error: unknown) => {
+        console.error('storage pressure check failed', safeErrorMessage(error));
+      }),
+    pressureCheckIntervalMs,
+  );
+  pressureTimer.unref();
 
   return {
     close: async () => {
+      clearInterval(pressureTimer);
+      await pressureCheck;
       await worker.close();
       await queue.close();
     },

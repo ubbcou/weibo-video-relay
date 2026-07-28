@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { buildApp } from '../src/app.js';
+import { DOWNLOAD_DIRECTORY_SOFT_LIMIT_BYTES } from '@ifnet/download-accounting';
 import { createFailClosedExternalServices } from '../src/runtime/external-services.js';
 import { createReadinessCheck, type ReadinessRedis } from '../src/runtime/readiness.js';
 
@@ -32,6 +33,12 @@ function createApp(redis: ReadinessRedis, downloadsDirectory: string, now = 20_0
       heartbeatMaxAgeMs: 15_000,
       now: () => now,
       redis,
+      storagePressure: async () => ({
+        checkedAt: now,
+        directoryBytes: 0,
+        hostUsedPercent: 10,
+        level: 'normal',
+      }),
     }),
     externalServices: createFailClosedExternalServices(),
   });
@@ -106,6 +113,77 @@ describe('runtime readiness through the HTTP boundary', () => {
         redis: { status: 'ok' },
         storage: { message: 'Download storage is unavailable', status: 'unavailable' },
         worker: { status: 'ok' },
+      },
+      status: 'not_ready',
+    });
+  });
+
+  it('keeps liveness healthy while readiness rejects new work under disk pressure', async () => {
+    const downloadsDirectory = await createDownloadsDirectory();
+    const app = buildApp({
+      checkReadiness: createReadinessCheck({
+        downloadsDirectory,
+        heartbeatKey: 'worker:heartbeat',
+        heartbeatMaxAgeMs: 15_000,
+        now: () => 20_000,
+        redis: { get: async () => '19000', ping: async () => 'PONG' },
+        storagePressure: async () => ({
+          checkedAt: 20_000,
+          directoryBytes: 0,
+          hostUsedPercent: 80,
+          level: 'rejecting',
+        }),
+      }),
+      externalServices: createFailClosedExternalServices(),
+    });
+    apps.push(app);
+
+    const [live, ready] = await Promise.all([
+      app.inject({ method: 'GET', url: '/api/health/live' }),
+      app.inject({ method: 'GET', url: '/api/health/ready' }),
+    ]);
+
+    expect(live.statusCode).toBe(200);
+    expect(ready.statusCode).toBe(503);
+    expect(ready.json()).toMatchObject({
+      checks: {
+        storage: { message: 'Download storage is under pressure', status: 'unavailable' },
+      },
+      status: 'not_ready',
+    });
+  });
+
+  it('reports storage unavailable when queued reservations consume the soft limit', async () => {
+    const downloadsDirectory = await createDownloadsDirectory();
+    const app = buildApp({
+      checkReadiness: createReadinessCheck({
+        downloadsDirectory,
+        getStorageCapacity: async () => ({
+          full: true,
+          remainingBytes: 0,
+          usedBytes: DOWNLOAD_DIRECTORY_SOFT_LIMIT_BYTES,
+        }),
+        heartbeatKey: 'worker:heartbeat',
+        heartbeatMaxAgeMs: 15_000,
+        now: () => 20_000,
+        redis: { get: async () => '19000', ping: async () => 'PONG' },
+        storagePressure: async () => ({
+          checkedAt: 20_000,
+          directoryBytes: 0,
+          hostUsedPercent: 10,
+          level: 'normal',
+        }),
+      }),
+      externalServices: createFailClosedExternalServices(),
+    });
+    apps.push(app);
+
+    const response = await app.inject({ method: 'GET', url: '/api/health/ready' });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toMatchObject({
+      checks: {
+        storage: { message: 'Download storage is under pressure', status: 'unavailable' },
       },
       status: 'not_ready',
     });

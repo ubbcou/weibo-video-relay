@@ -1,6 +1,6 @@
 # IFNET Video Relay
 
-公开微博视频下载服务的 TypeScript 单仓。当前完成 Task 07：在安全微博链接解析与视频预览之上，通过 BullMQ 单并发生成受保护且受资源约束的 MP4 下载文件。
+公开微博视频下载服务的 TypeScript 单仓。当前完成 Task 09：在安全微博链接解析与视频预览之上，通过 BullMQ 单并发生成受保护且受资源约束的 MP4，并在磁盘压力升高时主动降级。
 
 当前页面可以解析公开微博视频，展示标题、封面、时长、最高可用画质、预计大小和剩余解析额度；确认后可创建任务、轮询排队/下载/合并状态，并在完成后下载 MP4。
 
@@ -69,10 +69,10 @@ pnpm build
 ## 服务边界
 
 - `edge` 是唯一映射宿主机端口的容器，提供页面、API 代理和 Nginx 内部 MP4 文件传输。
-- `api` 提供 `/api/health/live` 和 `/api/health/ready`。
+- `api` 提供 `/api/health/live` 和 `/api/health/ready`，在主机磁盘达到 80% 或下载目录容量不足时拒绝新下载任务，但继续提供解析和已有文件下载能力。
 - `api` 通过 `POST /api/previews` 接收标准微博视频 URL 或 `t.cn` 短链接，逐跳完成域名、DNS 和连接目标校验后返回预览。
-- `worker` 写入 Redis 心跳，并以 BullMQ 全局单并发调用 `yt-dlp` 下载、调用 `ffmpeg -c copy` 无损复用为 MP4。单任务最多运行 15 分钟；未知大小的任务实际输出达到 500 MB 时终止整个进程组，并清理所有不完整产物。
-- `redis` 原子保存解析限额、全局并发租约、五分钟预览缓存和 Worker 心跳，不映射公网端口。
+- `worker` 写入 Redis 心跳，并以 BullMQ 全局单并发调用 `yt-dlp` 下载、调用 `ffmpeg -c copy` 无损复用为 MP4。单任务最多运行 15 分钟；未知大小的任务实际输出达到 500 MB 时终止整个进程组，并清理所有不完整产物。主机磁盘达到 90% 时暂停领取新任务，恢复后自动继续。
+- `redis` 原子保存解析限额、全局并发租约、五分钟预览缓存、下载存储预留和 Worker 心跳，不映射公网端口。
 - `storage-init` 只负责把共享下载卷交给非 root 的 Node.js 用户，完成后退出。
 - `downloads` 是 API、Worker 和 Nginx 共享的 Docker 卷；Nginx 以只读方式挂载。
 

@@ -12,7 +12,11 @@ import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
 import { Redis } from 'ioredis';
 
-import type { DownloadAccountingStore } from '@ifnet/download-accounting';
+import {
+  createRedisDownloadAccountingStore,
+  type DownloadAccountingStore,
+} from '@ifnet/download-accounting';
+import type { StoragePressureInspector } from '@ifnet/download-accounting/storage-pressure';
 
 import { buildApp } from '../../src/app.js';
 import { createBullDownloadTaskService } from '../../src/download/task-service.js';
@@ -27,6 +31,8 @@ export interface HttpHarnessOptions {
   cleanupIntervalMs?: number;
   createDownloadAccounting?: (redis: Redis) => DownloadAccountingStore;
   externalServices: ExternalServices;
+  pressureCheckIntervalMs?: number;
+  storagePressure?: StoragePressureInspector;
   workerEnvironment?: Readonly<Record<string, string>>;
 }
 
@@ -77,6 +83,8 @@ function startWorker(
       WORKER_HEARTBEAT_INTERVAL_MS: '100',
       WORKER_HEARTBEAT_KEY: heartbeatKey,
       WORKER_HEARTBEAT_TTL_MS: '5000',
+      DISK_PAUSE_USED_PERCENT: '101',
+      DISK_REJECT_USED_PERCENT: '101',
       ...workerEnvironment,
     },
     stdio: ['ignore', 'ignore', 'pipe'],
@@ -135,6 +143,14 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
   let closing: Promise<void> | undefined;
   const additionalApps: FastifyInstance[] = [];
   const additionalRedisClients: Redis[] = [];
+  const storagePressure: StoragePressureInspector =
+    options.storagePressure ??
+    (async () => ({
+      checkedAt: options.externalServices.now(),
+      directoryBytes: 0,
+      hostUsedPercent: 10,
+      level: 'normal',
+    }));
 
   async function cleanUp(): Promise<void> {
     const failures: unknown[] = [];
@@ -195,20 +211,27 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
       });
       await client.connect();
       additionalRedisClients.push(client);
+      const accounting =
+        options.createDownloadAccounting?.(client) ?? createRedisDownloadAccountingStore(client);
       const additionalApp = buildApp({
         checkReadiness: createReadinessCheck({
           downloadsDirectory,
+          getStorageCapacity: (measuredDirectoryBytes) =>
+            accounting.getStorageCapacity(measuredDirectoryBytes),
           heartbeatKey,
           heartbeatMaxAgeMs: 5_000,
           now: externalServices.now,
           redis: client,
+          storagePressure,
         }),
         externalServices,
         downloadTasks: createBullDownloadTaskService(client, {
-          accounting: options.createDownloadAccounting?.(client),
+          accounting,
           cleanupIntervalMs: options.cleanupIntervalMs,
           downloadsDirectory,
           now: externalServices.now,
+          pressureCheckIntervalMs: options.pressureCheckIntervalMs,
+          storagePressure,
         }),
         previewProtection: createRedisPreviewProtectionStore(client),
         previewTokenSecret: 'test-preview-token-secret',
@@ -229,20 +252,27 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
     );
     await waitForWorker(redis, heartbeatKey, worker);
 
+    const accounting =
+      options.createDownloadAccounting?.(redis) ?? createRedisDownloadAccountingStore(redis);
     app = buildApp({
       checkReadiness: createReadinessCheck({
         downloadsDirectory,
+        getStorageCapacity: (measuredDirectoryBytes) =>
+          accounting.getStorageCapacity(measuredDirectoryBytes),
         heartbeatKey,
         heartbeatMaxAgeMs: 5_000,
         now: options.externalServices.now,
         redis,
+        storagePressure,
       }),
       externalServices: options.externalServices,
       downloadTasks: createBullDownloadTaskService(redis, {
-        accounting: options.createDownloadAccounting?.(redis),
+        accounting,
         cleanupIntervalMs: options.cleanupIntervalMs,
         downloadsDirectory,
         now: options.externalServices.now,
+        pressureCheckIntervalMs: options.pressureCheckIntervalMs,
+        storagePressure,
       }),
       previewProtection: createRedisPreviewProtectionStore(redis),
       previewTokenSecret: 'test-preview-token-secret',

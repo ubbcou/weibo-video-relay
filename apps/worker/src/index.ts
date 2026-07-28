@@ -3,6 +3,8 @@ import process from 'node:process';
 import { Redis } from 'ioredis';
 
 import { DOWNLOAD_QUEUE_NAME } from '@ifnet/contracts';
+import { parseOptionalPositiveNumber } from '@ifnet/download-accounting';
+import { createStoragePressureInspector } from '@ifnet/download-accounting/storage-pressure';
 
 import { writeHeartbeat } from './heartbeat.js';
 import { createDownloadWorker } from './download-worker.js';
@@ -17,7 +19,12 @@ const ffmpegPath = process.env.FFMPEG_PATH ?? 'ffmpeg';
 const lockDurationMs = optionalNumber('WORKER_LOCK_DURATION_MS');
 const maxStalledCount = optionalNumber('WORKER_MAX_STALLED_COUNT');
 const stalledIntervalMs = optionalNumber('WORKER_STALLED_INTERVAL_MS');
-const taskTimeoutMs = optionalPositiveNumber('WORKER_TASK_TIMEOUT_MS');
+const taskTimeoutMs = parseOptionalPositiveNumber(process.env.WORKER_TASK_TIMEOUT_MS);
+const pressureCheckIntervalMs = parseOptionalPositiveNumber(
+  process.env.STORAGE_PRESSURE_CHECK_INTERVAL_MS,
+);
+const rejectUsedPercent = parseOptionalPositiveNumber(process.env.DISK_REJECT_USED_PERCENT);
+const pauseUsedPercent = parseOptionalPositiveNumber(process.env.DISK_PAUSE_USED_PERCENT);
 
 const redis = new Redis(redisUrl, {
   connectTimeout: 2_000,
@@ -38,9 +45,14 @@ const downloadWorker = await createDownloadWorker({
   ffmpegPath,
   lockDurationMs,
   maxStalledCount,
+  pressureCheckIntervalMs,
   queueName: DOWNLOAD_QUEUE_NAME,
   redis,
   stalledIntervalMs,
+  storagePressure: createStoragePressureInspector(downloadsDirectory, Date.now, {
+    pauseUsedPercent,
+    rejectUsedPercent,
+  }),
   taskTimeoutMs,
   ytDlpPath,
 });
@@ -66,9 +78,4 @@ console.log('worker heartbeat started');
 function optionalNumber(name: string): number | undefined {
   const value = process.env[name];
   return value === undefined ? undefined : Number(value);
-}
-
-function optionalPositiveNumber(name: string): number | undefined {
-  const value = optionalNumber(name);
-  return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
 }

@@ -3,6 +3,12 @@ import process from 'node:process';
 
 import { Redis } from 'ioredis';
 
+import {
+  createRedisDownloadAccountingStore,
+  parseOptionalPositiveNumber,
+} from '@ifnet/download-accounting';
+import { createStoragePressureInspector } from '@ifnet/download-accounting/storage-pressure';
+
 import { buildApp } from './app.js';
 import { createBullDownloadTaskService } from './download/task-service.js';
 import { createRedisPreviewProtectionStore } from './preview/preview-protection.js';
@@ -23,16 +29,26 @@ const redis = new Redis(redisUrl, {
   maxRetriesPerRequest: 1,
 });
 const externalServices = createProductionExternalServices();
+const storagePressure = createStoragePressureInspector(downloadsDirectory, externalServices.now, {
+  pauseUsedPercent: parseOptionalPositiveNumber(process.env.DISK_PAUSE_USED_PERCENT),
+  rejectUsedPercent: parseOptionalPositiveNumber(process.env.DISK_REJECT_USED_PERCENT),
+});
+const accounting = createRedisDownloadAccountingStore(redis);
 const downloadTasks = createBullDownloadTaskService(redis, {
+  accounting,
   downloadsDirectory,
   now: externalServices.now,
+  storagePressure,
 });
 const app = buildApp({
   checkReadiness: createReadinessCheck({
     downloadsDirectory,
+    getStorageCapacity: (measuredDirectoryBytes) =>
+      accounting.getStorageCapacity(measuredDirectoryBytes),
     heartbeatKey,
     heartbeatMaxAgeMs,
     redis,
+    storagePressure,
   }),
   externalServices,
   downloadTasks,

@@ -321,6 +321,7 @@ function PreviewQuotaStatus({
 
 function DownloadQuotaStatus({ quota }: { quota: DownloadQuota }) {
   const unavailable =
+    quota.availability !== 'available' ||
     quota.dailyRemaining === 0 ||
     quota.globalQueueRemaining === 0 ||
     quota.globalBytesRemaining === 0;
@@ -338,6 +339,13 @@ function DownloadQuotaStatus({ quota }: { quota: DownloadQuota }) {
       </p>
       <span>当前还可排队 {quota.globalQueueRemaining} 个任务</span>
       <span>今天全站还可生成 {formatQuotaBytes(quota.globalBytesRemaining)}</span>
+      <span>下载存储还可用 {formatQuotaBytes(quota.storageBytesRemaining)}</span>
+      {quota.availability === 'disk_pressure' ? (
+        <span>服务器磁盘压力较高，新任务暂不可用，请稍后重试。</span>
+      ) : null}
+      {quota.availability === 'storage_full' ? (
+        <span>下载存储空间不足，请等待过期文件清理后重试。</span>
+      ) : null}
     </div>
   );
 }
@@ -483,6 +491,8 @@ function TaskAction({
 
 function taskCreationUnavailableReason(quota: DownloadQuota | undefined): string | undefined {
   if (!quota) return undefined;
+  if (quota.availability === 'disk_pressure') return '磁盘压力较高，请稍后重试';
+  if (quota.availability === 'storage_full') return '存储空间不足，请稍后重试';
   if (quota.dailyRemaining === 0) return '今日个人下载额度已用完';
   if (quota.globalQueueRemaining === 0) return '全局下载队列已满';
   return undefined;

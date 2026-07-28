@@ -18,12 +18,18 @@ import {
 } from '@ifnet/contracts';
 import {
   DOWNLOAD_ADMISSION_LEASE_MS,
+  DOWNLOAD_UNKNOWN_SIZE_RESERVATION,
   createRedisDownloadAccountingStore,
   type AdmissionDecision,
   type DownloadAccountingStore,
   type DownloadQuota,
   type ReusableArtifact,
 } from '@ifnet/download-accounting';
+import {
+  createStoragePressureInspector,
+  type StoragePressureInspector,
+  type StoragePressureSnapshot,
+} from '@ifnet/download-accounting/storage-pressure';
 
 import type { PreviewTokenPayload } from '../preview/preview-token.js';
 import {
@@ -89,13 +95,16 @@ export class DownloadAdmissionError extends Error {
 }
 
 const DEFAULT_FILE_CLEANUP_INTERVAL_MS = 5 * 60 * 1_000;
+const DEFAULT_PRESSURE_CHECK_INTERVAL_MS = 5_000;
 
 export interface DownloadTaskServiceOptions {
   accounting?: DownloadAccountingStore;
   cleanupIntervalMs?: number;
   downloadsDirectory?: string;
   now?: () => number;
+  pressureCheckIntervalMs?: number;
   queueName?: string;
+  storagePressure?: StoragePressureInspector;
 }
 
 export function createBullDownloadTaskService(
@@ -110,8 +119,14 @@ export function createBullDownloadTaskService(
   });
   let reconciliationTimer: ReturnType<typeof setInterval> | undefined;
   let cleanupTimer: ReturnType<typeof setInterval> | undefined;
+  let pressureTimer: ReturnType<typeof setInterval> | undefined;
   let reconciliation: Promise<void> | undefined;
   let cleanup: Promise<void> | undefined;
+  const inspectStoragePressure =
+    options.storagePressure ??
+    (options.downloadsDirectory
+      ? createStoragePressureInspector(options.downloadsDirectory, now)
+      : undefined);
 
   const reconcileExpiredAdmissions = (): Promise<void> => {
     if (reconciliation) return reconciliation;
@@ -179,6 +194,7 @@ export function createBullDownloadTaskService(
     close: async () => {
       if (reconciliationTimer) clearInterval(reconciliationTimer);
       if (cleanupTimer) clearInterval(cleanupTimer);
+      if (pressureTimer) clearInterval(pressureTimer);
       await Promise.all([reconciliation, cleanup]);
       await queue.close();
     },
@@ -266,6 +282,17 @@ export function createBullDownloadTaskService(
     },
     createTask: async ({ clientIp, now, preview }) => {
       await reconcileExpiredAdmissions();
+      const pressure = await inspectStoragePressure?.();
+      if (pressure && pressure.level !== 'normal') {
+        if (pressure.level === 'paused') await reconcileFiles();
+        const quota = await quotaWithStorage(accounting, clientIp, now, pressure);
+        throw new DownloadAdmissionError({
+          allowed: false,
+          limit: 'disk_pressure',
+          quota,
+          retryAfterSeconds: 30,
+        });
+      }
       const taskId = randomUUID();
       const taskToken = randomBytes(32).toString('base64url');
       const { expiresAt: _previewExpiresAt, ...trustedPreview } = preview;
@@ -278,6 +305,9 @@ export function createBullDownloadTaskService(
         taskId,
       });
       if (!admission.allowed) throw new DownloadAdmissionError(admission);
+      let quota = pressure
+        ? await quotaWithStorage(accounting, clientIp, now, pressure, admission.quota)
+        : admission.quota;
       if (admission.artifact || admission.reuseSourceTaskId) {
         const reusedTask: ReusedTaskRecord = {
           artifact: admission.artifact,
@@ -298,7 +328,28 @@ export function createBullDownloadTaskService(
           await accounting.rollbackAdmission(taskId);
           throw error;
         }
-        return { quota: admission.quota, status: 'queued', taskId, taskToken };
+        return { quota, status: 'queued', taskId, taskToken };
+      }
+      const reservationBytes = preview.estimatedBytes ?? DOWNLOAD_UNKNOWN_SIZE_RESERVATION;
+      const storageReserved = await accounting.reserveStorage({
+        measuredDirectoryBytes: pressure?.directoryBytes ?? 0,
+        reservationBytes,
+        taskId,
+      });
+      if (!storageReserved) {
+        await accounting.rollbackAdmission(taskId);
+        quota = await quotaWithStorage(
+          accounting,
+          clientIp,
+          now,
+          pressure ?? normalStoragePressure(now),
+        );
+        throw new DownloadAdmissionError({
+          allowed: false,
+          limit: 'storage_capacity',
+          quota: { ...quota, availability: 'storage_full' },
+          retryAfterSeconds: 30,
+        });
       }
       try {
         await queue.add(
@@ -333,11 +384,20 @@ export function createBullDownloadTaskService(
         }
         await accounting.commitAdmission(taskId);
       }
-      return { quota: admission.quota, status: 'queued', taskId, taskToken };
+      quota = pressure
+        ? await quotaWithStorage(accounting, clientIp, now, pressure, admission.quota)
+        : admission.quota;
+      return { quota, status: 'queued', taskId, taskToken };
     },
     getQuota: async (input) => {
       await reconcileExpiredAdmissions();
-      return accounting.getQuota(input.clientIp, input.now);
+      const [quota, pressure] = await Promise.all([
+        accounting.getQuota(input.clientIp, input.now),
+        inspectStoragePressure?.(),
+      ]);
+      return pressure
+        ? quotaWithStorage(accounting, input.clientIp, input.now, pressure, quota)
+        : quota;
     },
     getTask: async (input) => {
       const reusedTask = await getAuthorizedReusedTask(redis, input);
@@ -398,6 +458,18 @@ export function createBullDownloadTaskService(
       await queue.waitUntilReady();
       await reconcileExpiredAdmissions();
       await reconcileFiles();
+      if (inspectStoragePressure) {
+        const monitorPressure = async (): Promise<void> => {
+          const pressure = await inspectStoragePressure();
+          if (pressure.level === 'paused') await reconcileFiles();
+        };
+        await monitorPressure();
+        pressureTimer = setInterval(
+          () => void monitorPressure().catch(() => undefined),
+          options.pressureCheckIntervalMs ?? DEFAULT_PRESSURE_CHECK_INTERVAL_MS,
+        );
+        pressureTimer.unref();
+      }
       reconciliationTimer = setInterval(() => {
         void reconcileExpiredAdmissions().catch(() => undefined);
       }, DOWNLOAD_ADMISSION_LEASE_MS);
@@ -411,6 +483,33 @@ export function createBullDownloadTaskService(
       }
     },
   };
+}
+
+async function quotaWithStorage(
+  accounting: DownloadAccountingStore,
+  clientIp: string,
+  now: number,
+  pressure: StoragePressureSnapshot,
+  quota?: DownloadQuota,
+): Promise<DownloadQuota> {
+  const [base, capacity] = await Promise.all([
+    quota ?? accounting.getQuota(clientIp, now),
+    accounting.getStorageCapacity(pressure.directoryBytes),
+  ]);
+  return {
+    ...base,
+    availability:
+      pressure.level === 'normal'
+        ? capacity.full
+          ? 'storage_full'
+          : 'available'
+        : 'disk_pressure',
+    storageBytesRemaining: capacity.remainingBytes,
+  };
+}
+
+function normalStoragePressure(now: number): StoragePressureSnapshot {
+  return { checkedAt: now, directoryBytes: 0, hostUsedPercent: 0, level: 'normal' };
 }
 
 async function getAuthorizedReusedTask(

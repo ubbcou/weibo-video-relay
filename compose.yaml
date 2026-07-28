@@ -17,7 +17,7 @@ services:
       - downloads:/data/downloads:ro
     depends_on:
       api:
-        condition: service_healthy
+        condition: service_started
     healthcheck:
       test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1/healthz']
       interval: 10s
@@ -35,6 +35,8 @@ services:
       REDIS_URL: redis://redis:6379
       PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:-}
       WORKER_HEARTBEAT_KEY: worker:heartbeat
+      DISK_REJECT_USED_PERCENT: ${DISK_REJECT_USED_PERCENT:-80}
+      DISK_PAUSE_USED_PERCENT: ${DISK_PAUSE_USED_PERCENT:-90}
     volumes:
       - downloads:/data/downloads
     depends_on:
@@ -64,6 +66,8 @@ services:
       REDIS_URL: redis://redis:6379
       DOWNLOAD_DIR: /data/downloads
       WORKER_HEARTBEAT_KEY: worker:heartbeat
+      DISK_REJECT_USED_PERCENT: ${DISK_REJECT_USED_PERCENT:-80}
+      DISK_PAUSE_USED_PERCENT: ${DISK_PAUSE_USED_PERCENT:-90}
       WORKER_TASK_TIMEOUT_MS: 900000
     volumes:
       - downloads:/data/downloads

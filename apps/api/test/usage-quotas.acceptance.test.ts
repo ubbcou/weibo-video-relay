@@ -375,6 +375,7 @@ describe('download usage quotas', () => {
       dailyRemaining: 4,
       globalBytesRemaining: 10 * 1024 ** 3,
       minuteRemaining: 4,
+      storageBytesRemaining: 10 * 1024 ** 3,
     });
   });
 
@@ -419,22 +420,30 @@ describe('download usage quotas', () => {
 
     now = nextShanghaiReset(now);
     expect(await getQuota(harness, '192.0.2.30')).toMatchObject({
+      availability: 'available',
       dailyRemaining: 5,
       globalBytesRemaining: 10 * 1024 ** 3,
       minuteRemaining: 5,
+      storageBytesRemaining: 240 * 1024 ** 2,
     });
     const nextDayPreviewToken = await createPreviewToken(
       harness,
       '192.0.2.30',
       'https://weibo.com/tv/show/1034:unknown-next-day',
     );
+    const storageLimited = await createTask(harness, nextDayPreviewToken, '192.0.2.30');
+    expect(storageLimited.statusCode).toBe(503);
+    expect(storageLimited.json()).toMatchObject({
+      error: { code: 'DOWNLOAD_STORAGE_FULL' },
+      quota: { availability: 'storage_full', storageBytesRemaining: 240 * 1024 ** 2 },
+    });
+
+    expect((await cancelTask(harness, tasks[0]!, '192.0.2.1')).statusCode).toBe(200);
     const nextDay = await createTask(harness, nextDayPreviewToken, '192.0.2.30');
     expect(nextDay.statusCode).toBe(201);
     expect((await getQuota(harness, '192.0.2.30')).globalBytesRemaining).toBe(
       10 * 1024 ** 3 - 500 * 1024 ** 2,
     );
-
-    expect((await cancelTask(harness, tasks[0]!, '192.0.2.1')).statusCode).toBe(200);
     expect((await getQuota(harness, '192.0.2.30')).globalBytesRemaining).toBe(
       10 * 1024 ** 3 - 500 * 1024 ** 2,
     );
@@ -606,6 +615,7 @@ async function getQuota(harness: HttpHarness, remoteAddress: string) {
     globalQueueRemaining: number;
     minuteRemaining: number;
     resetsAt: string;
+    storageBytesRemaining: number;
   };
 }
 

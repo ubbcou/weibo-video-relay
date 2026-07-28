@@ -44,7 +44,7 @@ export async function hasExpiredMarker(redis: Redis, taskId: string): Promise<bo
 }
 
 export async function reconcileDownloadFiles(input: {
-  accounting: Pick<DownloadAccountingStore, 'invalidateArtifact'>;
+  accounting: Pick<DownloadAccountingStore, 'invalidateArtifact' | 'releaseStorage'>;
   downloadsDirectory: string;
   now: number;
   queue: DownloadQueue;
@@ -78,6 +78,7 @@ export async function reconcileDownloadFiles(input: {
       continue;
     }
     await rm(resolve(input.downloadsDirectory, entry.name), { force: true, recursive: true });
+    await input.accounting.releaseStorage(entry.name);
   }
 }
 
@@ -115,6 +116,7 @@ async function expireArtifact(
       `${job.data.preview.videoId}:${job.data.preview.formatId}`,
       artifact.storageTaskId,
     ),
+    input.accounting.releaseStorage(artifact.storageTaskId),
   ]);
 }
 

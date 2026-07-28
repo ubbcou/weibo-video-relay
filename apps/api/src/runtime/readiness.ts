@@ -2,6 +2,14 @@ import { access, mkdir } from 'node:fs/promises';
 import { constants } from 'node:fs';
 
 import type { ReadyHealthResponse } from '@ifnet/contracts';
+import {
+  getDownloadStorageCapacity,
+  type DownloadStorageCapacity,
+} from '@ifnet/download-accounting';
+import {
+  createStoragePressureInspector,
+  type StoragePressureInspector,
+} from '@ifnet/download-accounting/storage-pressure';
 
 export interface ReadinessRedis {
   get: (key: string) => Promise<string | null>;
@@ -12,19 +20,33 @@ export interface ReadinessOptions {
   downloadsDirectory: string;
   heartbeatKey: string;
   heartbeatMaxAgeMs: number;
+  getStorageCapacity?: (measuredDirectoryBytes: number) => Promise<DownloadStorageCapacity>;
   now?: () => number;
   redis: ReadinessRedis;
+  storagePressure?: StoragePressureInspector;
 }
 
 type Checks = ReadyHealthResponse['checks'];
 
 export function createReadinessCheck(options: ReadinessOptions): () => Promise<Checks> {
   const now = options.now ?? Date.now;
+  const storagePressure =
+    options.storagePressure ?? createStoragePressureInspector(options.downloadsDirectory, now);
 
   return async () => {
     const [redis, storage, worker] = await Promise.all([
       checkRedis(options.redis),
-      checkStorage(options.downloadsDirectory),
+      checkStorage(
+        options.downloadsDirectory,
+        storagePressure,
+        options.getStorageCapacity ??
+          (async (measuredDirectoryBytes) =>
+            getDownloadStorageCapacity({
+              measuredDirectoryBytes,
+              reservedBytes: 0,
+              storedBytes: 0,
+            })),
+      ),
       checkWorker(options.redis, options.heartbeatKey, options.heartbeatMaxAgeMs, now),
     ]);
 
@@ -41,10 +63,19 @@ async function checkRedis(redis: ReadinessRedis): Promise<Checks['redis']> {
   }
 }
 
-async function checkStorage(downloadsDirectory: string): Promise<Checks['storage']> {
+async function checkStorage(
+  downloadsDirectory: string,
+  storagePressure: StoragePressureInspector,
+  getStorageCapacity: (measuredDirectoryBytes: number) => Promise<DownloadStorageCapacity>,
+): Promise<Checks['storage']> {
   try {
     await mkdir(downloadsDirectory, { recursive: true });
     await access(downloadsDirectory, constants.R_OK | constants.W_OK);
+    const pressure = await storagePressure();
+    const capacity = await getStorageCapacity(pressure.directoryBytes);
+    if (pressure.level !== 'normal' || capacity.full) {
+      return { status: 'unavailable', message: 'Download storage is under pressure' };
+    }
     return { status: 'ok' };
   } catch {
     return { status: 'unavailable', message: 'Download storage is unavailable' };

@@ -366,6 +366,11 @@ function sendDownloadAdmissionError(reply: FastifyReply, error: DownloadAdmissio
       message: '当前下载队列已满，请稍后重试。',
       statusCode: 503,
     },
+    disk_pressure: {
+      code: 'DOWNLOAD_DISK_PRESSURE',
+      message: '服务器磁盘压力较高，暂不接受新任务，请稍后重试。',
+      statusCode: 503,
+    },
     ip_queue: {
       code: 'TASK_IP_QUEUE_LIMIT',
       message: '你已有两个任务正在排队，请稍后重试。',
@@ -375,6 +380,11 @@ function sendDownloadAdmissionError(reply: FastifyReply, error: DownloadAdmissio
       code: 'TASK_MINUTE_LIMIT',
       message: '下载任务创建过于频繁，请稍后重试。',
       statusCode: 429,
+    },
+    storage_capacity: {
+      code: 'DOWNLOAD_STORAGE_FULL',
+      message: '下载文件存储空间暂时不足，请等待文件清理后重试。',
+      statusCode: 503,
     },
   } as const;
   const selected = response[decision.limit];

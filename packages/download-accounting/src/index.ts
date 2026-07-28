@@ -8,9 +8,36 @@ export const DOWNLOAD_DAILY_LIMIT = 5;
 export const DOWNLOAD_MINUTE_LIMIT = 5;
 export const DOWNLOAD_GLOBAL_QUEUE_LIMIT = 50;
 export const DOWNLOAD_GLOBAL_DAILY_BYTES_LIMIT = 10 * 1024 * 1024 * 1024;
+export const DOWNLOAD_DIRECTORY_SOFT_LIMIT_BYTES = 10 * 1024 * 1024 * 1024;
 export const DOWNLOAD_UNKNOWN_SIZE_RESERVATION = DOWNLOAD_MAX_FILE_BYTES;
 export const DOWNLOAD_QUEUE_RETRY_SECONDS = 2;
 export const DOWNLOAD_ADMISSION_LEASE_MS = 30_000;
+
+export function parseOptionalPositiveNumber(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export interface DownloadStorageCapacity {
+  full: boolean;
+  remainingBytes: number;
+  usedBytes: number;
+}
+
+export function getDownloadStorageCapacity(input: {
+  measuredDirectoryBytes: number;
+  reservedBytes: number;
+  storedBytes: number;
+}): DownloadStorageCapacity {
+  const usedBytes =
+    Math.max(0, input.measuredDirectoryBytes, input.storedBytes) + Math.max(0, input.reservedBytes);
+  return {
+    full: usedBytes >= DOWNLOAD_DIRECTORY_SOFT_LIMIT_BYTES,
+    remainingBytes: Math.max(0, DOWNLOAD_DIRECTORY_SOFT_LIMIT_BYTES - usedBytes),
+    usedBytes,
+  };
+}
 
 const MINUTE_MS = 60_000;
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1_000;
@@ -28,7 +55,14 @@ export interface ReusableArtifact {
   storageTaskId: string;
 }
 
-export type AdmissionFailure = 'daily' | 'global_bytes' | 'global_queue' | 'ip_queue' | 'minute';
+export type AdmissionFailure =
+  | 'daily'
+  | 'disk_pressure'
+  | 'global_bytes'
+  | 'global_queue'
+  | 'ip_queue'
+  | 'minute'
+  | 'storage_capacity';
 
 export type AdmissionDecision =
   | {
@@ -56,11 +90,18 @@ export interface DownloadAccountingStore {
   commitAdmission(taskId: string): Promise<void>;
   getExpiredAdmissions(now: number, limit: number): Promise<string[]>;
   getQuota(clientIp: string, now: number): Promise<DownloadQuota>;
+  getStorageCapacity(measuredDirectoryBytes: number): Promise<DownloadStorageCapacity>;
   invalidateArtifact(cacheKey: string, storageTaskId: string): Promise<void>;
   markActive(taskId: string): Promise<void>;
   prepareSourceCancellation(cacheKey: string, taskId: string): Promise<boolean>;
   releaseReuseFollower(sourceTaskId: string, taskId: string): Promise<void>;
   rollbackAdmission(taskId: string): Promise<void>;
+  releaseStorage(taskId: string): Promise<void>;
+  reserveStorage(input: {
+    measuredDirectoryBytes: number;
+    reservationBytes: number;
+    taskId: string;
+  }): Promise<boolean>;
   settleCancelled(taskId: string): Promise<void>;
   settleCompleted(taskId: string, artifact: ReusableArtifact): Promise<void>;
   settleFailed(taskId: string): Promise<void>;
@@ -180,6 +221,14 @@ redis.call('ZREM', ipOutstandingKey, ARGV[1])
 redis.call('ZREM', pendingAdmissionsKey, ARGV[1])
 if generationKey and redis.call('GET', generationKey) == ARGV[1] then redis.call('DEL', generationKey) end
 if followerKey and followerKey ~= '' then redis.call('SREM', followerKey, ARGV[1]) end
+local storageBytes = tonumber(redis.call('HGET', KEYS[4], 'bytes') or '0')
+local storageState = redis.call('HGET', KEYS[4], 'state')
+if storageState then
+  local storageCounterKey = storageState == 'stored' and KEYS[2] or KEYS[3]
+  local storageCounter = tonumber(redis.call('GET', storageCounterKey) or '0')
+  redis.call('SET', storageCounterKey, math.max(0, storageCounter - storageBytes))
+  redis.call('DEL', KEYS[4])
+end
 redis.call('DEL', KEYS[1])
 return 1
 `;
@@ -236,6 +285,21 @@ if cacheHit == 0 then
   end
 end
 if generationKey and redis.call('GET', generationKey) == ARGV[1] then redis.call('DEL', generationKey) end
+local storageBytes = tonumber(redis.call('HGET', KEYS[4], 'bytes') or '0')
+local storageState = redis.call('HGET', KEYS[4], 'state')
+if storageState then
+  local actualStorage = ARGV[2] == 'completed' and tonumber(ARGV[3]) or 0
+  local storageCounterKey = storageState == 'stored' and KEYS[2] or KEYS[3]
+  local storageCounter = tonumber(redis.call('GET', storageCounterKey) or '0')
+  redis.call('SET', storageCounterKey, math.max(0, storageCounter - storageBytes))
+  if ARGV[2] == 'completed' then
+    redis.call('INCRBY', KEYS[2], actualStorage)
+    redis.call('HSET', KEYS[4], 'bytes', actualStorage, 'state', 'stored')
+    redis.call('EXPIRE', KEYS[4], ARGV[6])
+  else
+    redis.call('DEL', KEYS[4])
+  end
+end
 redis.call('HSET', KEYS[1], 'state', 'settled')
 return 1
 `;
@@ -262,6 +326,38 @@ end
 return 0
 `;
 
+const RESERVE_STORAGE_SCRIPT = `
+local existing = redis.call('EXISTS', KEYS[3])
+if existing == 1 then return 1 end
+local stored = tonumber(redis.call('GET', KEYS[1]) or '0')
+local reserved = tonumber(redis.call('GET', KEYS[2]) or '0')
+local measured = tonumber(ARGV[1])
+local reservation = tonumber(ARGV[2])
+if math.max(stored, measured) + reserved + reservation > tonumber(ARGV[3]) then return 0 end
+redis.call('INCRBY', KEYS[2], reservation)
+redis.call('HSET', KEYS[3], 'bytes', reservation, 'state', 'reserved')
+redis.call('EXPIRE', KEYS[3], ARGV[4])
+return 1
+`;
+
+const RELEASE_STORAGE_SCRIPT = `
+local bytes = tonumber(redis.call('HGET', KEYS[3], 'bytes') or '0')
+local state = redis.call('HGET', KEYS[3], 'state')
+if not state then return 0 end
+local counterKey = state == 'stored' and KEYS[1] or KEYS[2]
+local counter = tonumber(redis.call('GET', counterKey) or '0')
+redis.call('SET', counterKey, math.max(0, counter - bytes))
+redis.call('DEL', KEYS[3])
+return 1
+`;
+
+const READ_STORAGE_CAPACITY_SCRIPT = `
+return {
+  tonumber(redis.call('GET', KEYS[1]) or '0'),
+  tonumber(redis.call('GET', KEYS[2]) or '0')
+}
+`;
+
 export function createRedisDownloadAccountingStore(
   redis: RedisLike,
   prefix = 'download-accounting',
@@ -272,6 +368,9 @@ export function createRedisDownloadAccountingStore(
   const generationKey = (cacheKey: string) => `${prefix}:generation:${hashed(cacheKey)}`;
   const followersKey = (taskId: string) => `${prefix}:followers:${taskId}`;
   const pendingAdmissionsKey = `${prefix}:admissions:pending`;
+  const reservedStorageKey = `${prefix}:storage:reserved-bytes`;
+  const storedStorageKey = `${prefix}:storage:stored-bytes`;
+  const storageTaskKey = (taskId: string) => `${prefix}:storage:task:${taskId}`;
 
   return {
     async admit(input) {
@@ -355,6 +454,16 @@ export function createRedisDownloadAccountingStore(
         window.resetsAt,
       );
     },
+    async getStorageCapacity(measuredDirectoryBytes) {
+      const raw = rawValues(
+        await redis.eval(READ_STORAGE_CAPACITY_SCRIPT, 2, storedStorageKey, reservedStorageKey),
+      );
+      return getDownloadStorageCapacity({
+        measuredDirectoryBytes,
+        reservedBytes: Number(raw[1] ?? 0),
+        storedBytes: Number(raw[0] ?? 0),
+      });
+    },
     async invalidateArtifact(cacheKey, storageTaskId) {
       await redis.eval(INVALIDATE_ARTIFACT_SCRIPT, 1, artifactKey(cacheKey), storageTaskId);
     },
@@ -375,7 +484,38 @@ export function createRedisDownloadAccountingStore(
       await redis.eval(RELEASE_REUSE_FOLLOWER_SCRIPT, 1, followersKey(sourceTaskId), taskId);
     },
     async rollbackAdmission(taskId) {
-      await redis.eval(ROLLBACK_SCRIPT, 1, taskKey(taskId), taskId);
+      await redis.eval(
+        ROLLBACK_SCRIPT,
+        4,
+        taskKey(taskId),
+        storedStorageKey,
+        reservedStorageKey,
+        storageTaskKey(taskId),
+        taskId,
+      );
+    },
+    async releaseStorage(taskId) {
+      await redis.eval(
+        RELEASE_STORAGE_SCRIPT,
+        3,
+        storedStorageKey,
+        reservedStorageKey,
+        storageTaskKey(taskId),
+      );
+    },
+    async reserveStorage(input) {
+      const raw = await redis.eval(
+        RESERVE_STORAGE_SCRIPT,
+        3,
+        storedStorageKey,
+        reservedStorageKey,
+        storageTaskKey(input.taskId),
+        input.measuredDirectoryBytes,
+        input.reservationBytes,
+        DOWNLOAD_DIRECTORY_SOFT_LIMIT_BYTES,
+        TASK_TTL_SECONDS,
+      );
+      return Number(raw) === 1;
     },
     async settleCancelled(taskId) {
       await settle(taskId, 'cancelled');
@@ -399,13 +539,17 @@ export function createRedisDownloadAccountingStore(
     const ttlMs = artifact ? Math.max(0, artifact.expiresAt - Date.now()) : 0;
     await redis.eval(
       SETTLE_SCRIPT,
-      1,
+      4,
       taskKey(taskId),
+      storedStorageKey,
+      reservedStorageKey,
+      storageTaskKey(taskId),
       taskId,
       status,
       artifact?.fileSize ?? 0,
       artifact ? JSON.stringify(artifact) : '',
       ttlMs,
+      TASK_TTL_SECONDS,
     );
   }
 }
@@ -560,6 +704,7 @@ function createQuota(
   resetsAt: string,
 ): DownloadQuota {
   return {
+    availability: 'available',
     dailyRemaining: Math.max(0, DOWNLOAD_DAILY_LIMIT - daily),
     globalBytesRemaining: Math.max(0, DOWNLOAD_GLOBAL_DAILY_BYTES_LIMIT - globalBytes),
     globalQueueRemaining: Math.max(
@@ -571,6 +716,7 @@ function createQuota(
     ),
     minuteRemaining: Math.max(0, DOWNLOAD_MINUTE_LIMIT - minute),
     resetsAt,
+    storageBytesRemaining: DOWNLOAD_DIRECTORY_SOFT_LIMIT_BYTES,
   };
 }
 
@@ -579,5 +725,6 @@ function retryAfter(limit: AdmissionFailure, window: QuotaWindow, now: number): 
   if (limit === 'daily' || limit === 'global_bytes') {
     return Math.ceil((window.resetsAtMs - now) / 1_000);
   }
+  if (limit === 'disk_pressure' || limit === 'storage_capacity') return 30;
   return DOWNLOAD_QUEUE_RETRY_SECONDS;
 }

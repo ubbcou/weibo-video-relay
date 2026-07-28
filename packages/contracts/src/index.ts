@@ -70,11 +70,13 @@ export interface CreateDownloadTaskResponse {
 }
 
 export interface DownloadQuota {
+  availability: 'available' | 'disk_pressure' | 'storage_full';
   dailyRemaining: number;
   globalBytesRemaining: number;
   globalQueueRemaining: number;
   minuteRemaining: number;
   resetsAt: string;
+  storageBytesRemaining: number;
 }
 
 export type DownloadTaskFailureCode =
@@ -96,6 +98,8 @@ export type DownloadErrorCode =
   | 'TASK_IP_QUEUE_LIMIT'
   | 'DOWNLOAD_QUEUE_FULL'
   | 'DOWNLOAD_GLOBAL_BYTES_LIMIT'
+  | 'DOWNLOAD_DISK_PRESSURE'
+  | 'DOWNLOAD_STORAGE_FULL'
   | DownloadTaskFailureCode
   | 'TASK_CANCELLED';
 
