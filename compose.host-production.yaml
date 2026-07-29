@@ -1,0 +1,11 @@
+services:
+  edge:
+    entrypoint: ['/bin/sh', '/opt/ifnet/start-host-proxy.sh']
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?APP_DOMAIN is required}
+    ports:
+      - '${APP_BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-18080}:80'
+
+  api:
+    environment:
+      PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:?PREVIEW_TOKEN_SECRET is required}

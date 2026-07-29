@@ -19,8 +19,11 @@ read_environment() {
 
 domain=$(read_environment APP_DOMAIN)
 email=$(read_environment CERTBOT_EMAIL)
+deployment_mode=$(read_environment PRODUCTION_DEPLOYMENT_MODE)
+bind_address=$(read_environment APP_BIND_ADDRESS)
 port=$(read_environment APP_PORT)
 secret=$(read_environment PREVIEW_TOKEN_SECRET)
+deployment_mode=${deployment_mode:-standalone}
 
 case "$domain" in
   '' | *[!a-z0-9.-]* | .* | *..* | *.)
@@ -35,10 +38,34 @@ case "$email" in
     exit 1
     ;;
 esac
-if [ "$port" != 80 ]; then
-  echo "APP_PORT must be 80 in production" >&2
-  exit 1
-fi
+case "$deployment_mode" in
+  standalone)
+    if [ "$port" != 80 ]; then
+      echo "APP_PORT must be 80 in standalone production" >&2
+      exit 1
+    fi
+    ;;
+  host-proxy)
+    if [ "$bind_address" != 127.0.0.1 ]; then
+      echo "APP_BIND_ADDRESS must be 127.0.0.1 in host-proxy production" >&2
+      exit 1
+    fi
+    case "$port" in
+      '' | *[!0-9]*)
+        echo "APP_PORT must be a numeric loopback port in host-proxy production" >&2
+        exit 1
+        ;;
+    esac
+    if [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; then
+      echo "APP_PORT must be between 1024 and 65535 in host-proxy production" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "PRODUCTION_DEPLOYMENT_MODE must be standalone or host-proxy" >&2
+    exit 1
+    ;;
+esac
 if [ "${#secret}" -lt 32 ] || [ "$secret" = replace-with-output-from-openssl-rand-base64-48 ]; then
   echo "PREVIEW_TOKEN_SECRET must be a generated secret of at least 32 characters" >&2
   exit 1
@@ -49,18 +76,34 @@ release_tag=${RELEASE_TAG:-$(git rev-parse --short=12 HEAD)}
 export RELEASE_TAG
 
 compose() {
-  docker compose \
-    --project-name "$project_name" \
-    --env-file "$environment_file" \
-    -f compose.yaml \
-    -f compose.production.yaml \
-    "$@"
+  case "$deployment_mode" in
+    standalone)
+      docker compose \
+        --project-name "$project_name" \
+        --env-file "$environment_file" \
+        -f compose.yaml \
+        -f compose.production.yaml \
+        "$@"
+      ;;
+    host-proxy)
+      docker compose \
+        --project-name "$project_name" \
+        --env-file "$environment_file" \
+        -f compose.yaml \
+        -f compose.host-production.yaml \
+        "$@"
+      ;;
+  esac
 }
 
 wait_for_http() {
   attempts=0
-  until curl --fail --silent --show-error -H "Host: $domain" http://127.0.0.1/healthz \
-    >/dev/null
+  until curl --fail --silent --show-error \
+    -H "Host: $domain" \
+    -H "X-Real-IP: 127.0.0.1" \
+    -H "X-Forwarded-For: 127.0.0.1" \
+    -H "X-Forwarded-Proto: https" \
+    "http://127.0.0.1:$port/api/health/live" >/dev/null
   do
     attempts=$((attempts + 1))
     if [ "$attempts" -ge 30 ]; then
@@ -92,31 +135,40 @@ case "$deployment_strategy" in
     compose build
     ;;
   pull)
-    compose pull edge api worker redis certbot-renew
+    if [ "$deployment_mode" = standalone ]; then
+      compose pull edge api worker redis certbot-renew
+    else
+      compose pull edge api worker redis
+    fi
     ;;
   *)
     echo "DEPLOY_STRATEGY must be build or pull" >&2
     exit 1
     ;;
 esac
-compose run --rm tls-bootstrap
-compose up -d --remove-orphans redis api worker edge
-wait_for_http
+if [ "$deployment_mode" = standalone ]; then
+  compose run --rm tls-bootstrap
+  compose up -d --remove-orphans redis api worker edge
+  wait_for_http
 
-compose run --rm --entrypoint certbot certbot-renew \
-  certonly \
-  --webroot \
-  --webroot-path /var/www/certbot \
-  --domain "$domain" \
-  --email "$email" \
-  --agree-tos \
-  --no-eff-email \
-  --non-interactive \
-  --keep-until-expiring
+  compose run --rm --entrypoint certbot certbot-renew \
+    certonly \
+    --webroot \
+    --webroot-path /var/www/certbot \
+    --domain "$domain" \
+    --email "$email" \
+    --agree-tos \
+    --no-eff-email \
+    --non-interactive \
+    --keep-until-expiring
 
-compose restart edge
-compose up -d certbot-renew
+  compose restart edge
+  compose up -d certbot-renew
+else
+  compose up -d --remove-orphans redis api worker edge
+  wait_for_http
+fi
 wait_for_https
 compose ps
 
-echo "Production release $release_tag ($deployment_strategy) is running at https://$domain"
+echo "Production release $release_tag ($deployment_strategy, $deployment_mode) is running at https://$domain"

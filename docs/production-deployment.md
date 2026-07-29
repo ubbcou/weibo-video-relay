@@ -1,20 +1,24 @@
 # `wb.ifnet.top` 生产部署
 
-本文档对应单台 2 核 4 GB Linux 主机 `101.35.246.254`。生产环境只由 Nginx
-发布 80/443；API、Worker 和 Redis 仅存在于 Docker 内部网络。所有命令都在仓库根目录执行。
+本文档对应单台 2 核 4 GB Linux 主机 `101.35.246.254`。宿主机已有 Nginx 继续独占 80/443，
+应用的容器 Nginx 只绑定 `127.0.0.1:18080`；API、Worker 和 Redis 仅存在于 Docker 内部网络。
+所有命令都在仓库根目录执行。
 
 ## 1. 部署前检查
 
-服务器需要安装 Docker Engine、Docker Compose 插件、Git、curl 和 OpenSSL。先确认：
+服务器需要安装宿主机 Nginx、Certbot、Docker Engine、Docker Compose 插件、Git、curl 和
+OpenSSL。先确认：
 
 ```bash
 docker version
 docker compose version
+nginx -v
+certbot --version
 git --version
 curl --version
 ```
 
-Cloudflare 中创建以下记录：
+源站和 Let’s Encrypt 证书验收通过后，在 Cloudflare 中把记录改为：
 
 - 类型：`A`
 - 名称：`wb`
@@ -59,7 +63,9 @@ chmod 600 .env.production
 编辑 `.env.production`，至少核对：
 
 - `APP_DOMAIN=wb.ifnet.top`
-- `APP_PORT=80`
+- `PRODUCTION_DEPLOYMENT_MODE=host-proxy`
+- `APP_BIND_ADDRESS=127.0.0.1`
+- `APP_PORT=18080`
 - `CERTBOT_EMAIL` 是可接收续期告警的真实邮箱
 - 所有卷名在同一主机上保持不变
 
@@ -91,7 +97,8 @@ cp .env.production.example .env.production
 
 把 GitHub Actions 专用 ED25519 公钥加入该用户的 `~/.ssh/authorized_keys`。私钥只保存到
 GitHub `production` Environment，不要复制到服务器或仓库。部署用户还需要能够读取仓库和执行
-Docker，但不应拥有修改防火墙、SSH 配置或其他系统服务的 sudo 权限。
+Docker，但不应拥有修改防火墙、SSH 配置或其他系统服务的 sudo 权限。宿主机 Nginx 配置位于
+`infra/host-nginx/`，只在首次部署或入口拓扑变化时由管理员安装。
 
 如果仓库是私有的，生产机还要配置一把独立的只读 GitHub Deploy Key，供 `git fetch` 使用。
 它与“GitHub Actions 连接生产机”的 SSH Key 方向相反，不能复用：前者私钥在生产机，后者私钥
@@ -107,7 +114,7 @@ Docker，但不应拥有修改防火墙、SSH 配置或其他系统服务的 sud
 3. 进入受保护的 `production` Environment；
 4. 使用预先保存并校验的 Host Key 通过 SSH 连接生产机；
 5. 使用本次作业的短期 `GITHUB_TOKEN` 登录 GHCR，拉取指定 SHA 镜像；
-6. 切换服务器 checkout 到相同 SHA，运行生产 Compose、证书和健康检查。
+6. 切换服务器 checkout 到相同 SHA，运行 loopback-only 生产 Compose 和 HTTPS 健康检查。
 
 GitHub 仓库中创建名为 `production` 的 Environment，配置以下 Secrets：
 
@@ -154,25 +161,19 @@ git push origin v0.1.0
 普通分支 push 和 Pull Request 只运行 CI，不发布镜像、不读取生产 Secrets。回滚使用已有 `v*`
 标签，避免从未合并分支发布生产镜像。
 
-首次 Actions 发布前必须先完成 DNS-only、80/443 防火墙和服务器初始化。发布脚本会：
+首次 Actions 发布前必须先完成宿主机 Nginx、Let’s Encrypt、80/443 防火墙和服务器初始化；
+DNS 可以在源站验证完成后再切换。发布脚本会：
 
 1. 校验生产 Compose、域名、邮箱和密钥；
 2. 拉取由 Actions 构建并以完整提交 SHA 标记的 API/Worker 与 Nginx 镜像；
-3. 创建稳定命名的 downloads、Redis AOF、证书和 ACME 卷；
-4. 使用一天有效的临时证书启动 Nginx；
-5. 通过 HTTP-01 为真实域名签发证书并切换到 HTTPS；
-6. 启动每 12 小时检查一次的 Certbot 续期容器；
-7. 等待 HTTPS 存活检查通过。
+3. 创建稳定命名的 downloads 和 Redis AOF 卷；
+4. 只在 `127.0.0.1:18080` 启动容器入口；
+5. 先验证 loopback 容器入口，再通过宿主机 Nginx 验证 HTTPS 存活接口。
 
-证书更新后，Nginx 最迟五分钟内检测到证书指纹变化并平滑重载。可手工验证续期：
+宿主机 Certbot timer 负责自动续期，并通过 deploy hook 平滑重载 Nginx。可手工验证续期：
 
 ```bash
-docker compose \
-  --project-name wb-ifnet \
-  --env-file .env.production \
-  -f compose.yaml \
-  -f compose.production.yaml \
-  run --rm --entrypoint certbot certbot-renew renew --dry-run
+sudo certbot renew --dry-run
 ```
 
 ## 5. 健康、日志与运行状态
@@ -185,7 +186,7 @@ docker compose \
   --project-name wb-ifnet \
   --env-file .env.production \
   -f compose.yaml \
-  -f compose.production.yaml \
+  -f compose.host-production.yaml \
   ps
 ```
 
@@ -197,8 +198,8 @@ docker compose \
   --project-name wb-ifnet \
   --env-file .env.production \
   -f compose.yaml \
-  -f compose.production.yaml \
-  logs --since 30m --tail 200 api worker edge redis certbot-renew
+  -f compose.host-production.yaml \
+  logs --since 30m --tail 200 api worker edge redis
 ```
 
 不要用 `docker inspect`、shell trace 或未脱敏的临时调试命令把 `.env.production` 和任务 Token
@@ -233,10 +234,10 @@ DEPLOY_STRATEGY=build ./scripts/deploy-production.sh
 
 - Redis AOF/RDB：队列、任务、额度、授权、预留和文件引用；
 - downloads：仍在 30 分钟有效期内的 MP4；
-- letsencrypt：证书、私钥和 ACME 账号；
+- 宿主机 `/etc/letsencrypt`：由主机级备份统一保护，应用备份不会复制其他域名的证书；
 - `.env.production`：必须单独存入加密密码库。
 
-一致性备份会短暂停止对外服务和写入，执行 Redis `SAVE`，然后归档三个卷：
+一致性备份会短暂停止对外服务和写入，执行 Redis `SAVE`，然后归档 downloads 和 Redis 两个卷：
 
 ```bash
 sudo BACKUP_ROOT=/var/backups/wb-ifnet ./scripts/backup-production.sh
@@ -251,7 +252,7 @@ docker compose \
   --project-name wb-ifnet \
   --env-file .env.production \
   -f compose.yaml \
-  -f compose.production.yaml \
+  -f compose.host-production.yaml \
   down
 
 docker run --rm -v wb_ifnet_downloads:/target \
@@ -260,10 +261,6 @@ docker run --rm -v wb_ifnet_downloads:/target \
 docker run --rm -v wb_ifnet_redis_data:/target \
   -v /var/backups/wb-ifnet/<UTC_TIMESTAMP>:/backup:ro \
   alpine:3.22 tar -C /target -xzf /backup/redis-data.tar.gz
-docker run --rm -v wb_ifnet_letsencrypt:/target \
-  -v /var/backups/wb-ifnet/<UTC_TIMESTAMP>:/backup:ro \
-  alpine:3.22 tar -C /target -xzf /backup/letsencrypt.tar.gz
-
 ./scripts/deploy-production.sh
 ```
 
@@ -285,7 +282,7 @@ docker compose \
   --project-name wb-ifnet \
   --env-file .env.production \
   -f compose.yaml \
-  -f compose.production.yaml \
+  -f compose.host-production.yaml \
   stop api worker
 ```
 
@@ -298,7 +295,7 @@ docker compose \
   --project-name wb-ifnet \
   --env-file .env.production \
   -f compose.yaml \
-  -f compose.production.yaml \
+  -f compose.host-production.yaml \
   up -d --no-build api worker edge
 ```
 
@@ -332,15 +329,15 @@ unset TASK_ID TASK_TOKEN
 set -o history
 ```
 
-最终还应从云厂商控制台复核安全组，从 Cloudflare 控制台复核灰云状态，并在服务器上确认只有
-Nginx 映射宿主机端口：
+最终还应从云厂商控制台复核安全组，从 Cloudflare 控制台复核灰云状态，并在服务器上确认应用
+容器只映射 loopback 端口：
 
 ```bash
 docker compose \
   --project-name wb-ifnet \
   --env-file .env.production \
   -f compose.yaml \
-  -f compose.production.yaml \
+  -f compose.host-production.yaml \
   ps
 sudo ss -lntp
 ```

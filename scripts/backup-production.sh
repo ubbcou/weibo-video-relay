@@ -27,6 +27,7 @@ read_environment() {
 downloads_volume=$(read_environment DOWNLOADS_VOLUME_NAME wb_ifnet_downloads)
 redis_volume=$(read_environment REDIS_VOLUME_NAME wb_ifnet_redis_data)
 letsencrypt_volume=$(read_environment LETSENCRYPT_VOLUME_NAME wb_ifnet_letsencrypt)
+deployment_mode=$(read_environment PRODUCTION_DEPLOYMENT_MODE standalone)
 timestamp=$(date -u +%Y%m%dT%H%M%SZ)
 backup_directory="$backup_root/$timestamp"
 
@@ -36,12 +37,28 @@ backup_directory=$(CDPATH= cd -- "$backup_directory" && pwd)
 cd "$repository_root"
 
 compose() {
-  docker compose \
-    --project-name "$project_name" \
-    --env-file "$environment_file" \
-    -f compose.yaml \
-    -f compose.production.yaml \
-    "$@"
+  case "$deployment_mode" in
+    standalone)
+      docker compose \
+        --project-name "$project_name" \
+        --env-file "$environment_file" \
+        -f compose.yaml \
+        -f compose.production.yaml \
+        "$@"
+      ;;
+    host-proxy)
+      docker compose \
+        --project-name "$project_name" \
+        --env-file "$environment_file" \
+        -f compose.yaml \
+        -f compose.host-production.yaml \
+        "$@"
+      ;;
+    *)
+      echo "Unsupported PRODUCTION_DEPLOYMENT_MODE: $deployment_mode" >&2
+      exit 1
+      ;;
+  esac
 }
 
 resume_services() {
@@ -49,7 +66,11 @@ resume_services() {
 }
 trap resume_services EXIT HUP INT TERM
 
-compose stop edge certbot-renew worker api
+if [ "$deployment_mode" = standalone ]; then
+  compose stop edge certbot-renew worker api
+else
+  compose stop edge worker api
+fi
 compose exec -T redis redis-cli SAVE >/dev/null
 compose stop redis
 
@@ -65,13 +86,21 @@ archive_volume() {
 
 archive_volume "$downloads_volume" downloads.tar.gz
 archive_volume "$redis_volume" redis-data.tar.gz
-archive_volume "$letsencrypt_volume" letsencrypt.tar.gz
+if [ "$deployment_mode" = standalone ]; then
+  archive_volume "$letsencrypt_volume" letsencrypt.tar.gz
+fi
 
 git rev-parse HEAD >"$backup_directory/release.txt"
-sha256sum \
-  "$backup_directory/downloads.tar.gz" \
-  "$backup_directory/redis-data.tar.gz" \
-  "$backup_directory/letsencrypt.tar.gz" >"$backup_directory/SHA256SUMS"
+if [ "$deployment_mode" = standalone ]; then
+  sha256sum \
+    "$backup_directory/downloads.tar.gz" \
+    "$backup_directory/redis-data.tar.gz" \
+    "$backup_directory/letsencrypt.tar.gz" >"$backup_directory/SHA256SUMS"
+else
+  sha256sum \
+    "$backup_directory/downloads.tar.gz" \
+    "$backup_directory/redis-data.tar.gz" >"$backup_directory/SHA256SUMS"
+fi
 
 trap - EXIT HUP INT TERM
 resume_services

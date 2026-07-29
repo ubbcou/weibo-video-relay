@@ -16,7 +16,9 @@ RUN apk add --no-cache openssl
 
 COPY infra/nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY infra/nginx/bootstrap-tls.sh /opt/ifnet/bootstrap-tls.sh
+COPY infra/nginx/host-proxy.conf.template /opt/ifnet/host-proxy.conf.template
 COPY infra/nginx/production.conf.template /opt/ifnet/production.conf.template
+COPY infra/nginx/start-host-proxy.sh /opt/ifnet/start-host-proxy.sh
 COPY infra/nginx/start-production.sh /opt/ifnet/start-production.sh
 COPY --from=web-builder /app/apps/web/dist /usr/share/nginx/html
 

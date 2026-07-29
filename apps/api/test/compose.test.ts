@@ -51,7 +51,7 @@ describe('Docker Compose degradation boundary', () => {
     expect(worker).toContain('mem_limit: 1536m');
   });
 
-  it('defines a fail-closed TLS edge, automatic renewal, required secrets, and stable volumes', async () => {
+  it('defines a fail-closed standalone TLS edge, automatic renewal, required secrets, and stable volumes', async () => {
     const [compose, nginx] = await Promise.all([
       readFile(new URL('../../../compose.production.yaml', import.meta.url), 'utf8'),
       readFile(new URL('../../../infra/nginx/production.conf.template', import.meta.url), 'utf8'),
@@ -70,5 +70,31 @@ describe('Docker Compose degradation boundary', () => {
     expect(nginx).toContain('location /protected-downloads/');
     expect(nginx).toContain('internal;');
     expect(nginx).toContain('add_header Accept-Ranges bytes always;');
+  });
+
+  it('supports a loopback-only edge behind the existing production host Nginx', async () => {
+    const [compose, innerNginx, hostNginx, defaultHost] = await Promise.all([
+      readFile(new URL('../../../compose.host-production.yaml', import.meta.url), 'utf8'),
+      readFile(new URL('../../../infra/nginx/host-proxy.conf.template', import.meta.url), 'utf8'),
+      readFile(new URL('../../../infra/host-nginx/wb.ifnet.top.conf', import.meta.url), 'utf8'),
+      readFile(
+        new URL('../../../infra/host-nginx/00-default-reject.conf', import.meta.url),
+        'utf8',
+      ),
+    ]);
+
+    expect(compose).toContain('${APP_BIND_ADDRESS:-127.0.0.1}');
+    expect(compose).toContain('${APP_PORT:-18080}:80');
+    expect(compose).toContain('/opt/ifnet/start-host-proxy.sh');
+    expect(compose).toContain(
+      'PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:?PREVIEW_TOKEN_SECRET is required}',
+    );
+    expect(innerNginx).toContain('proxy_set_header X-Forwarded-For $http_x_forwarded_for;');
+    expect(innerNginx).toContain('location /protected-downloads/');
+    expect(innerNginx).toContain('internal;');
+    expect(hostNginx).toContain('proxy_pass http://127.0.0.1:18080;');
+    expect(hostNginx).toContain('proxy_set_header X-Forwarded-For $remote_addr;');
+    expect(hostNginx).toContain('/etc/letsencrypt/live/wb.ifnet.top/fullchain.pem');
+    expect(defaultHost).toContain('ssl_reject_handshake on;');
   });
 });
