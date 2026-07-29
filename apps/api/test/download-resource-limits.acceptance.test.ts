@@ -51,7 +51,7 @@ describe('download resource limits', () => {
 
     try {
       const failed = await waitForStatus(harness, task, '203.0.113.70', 'failed');
-      expect(failed.json()).toMatchObject({
+      expect(failed.json(), harness.readWorkerStderr()).toMatchObject({
         attempt: 1,
         error: {
           code: 'DOWNLOAD_FILE_TOO_LARGE',
@@ -102,7 +102,7 @@ describe('download resource limits', () => {
 
     try {
       const failed = await waitForStatus(harness, first, '203.0.113.71', 'failed');
-      expect(failed.json()).toMatchObject({
+      expect(failed.json(), harness.readWorkerStderr()).toMatchObject({
         attempt: 1,
         error: { code: 'DOWNLOAD_TIMEOUT', message: '下载任务运行超时，已终止。' },
       });
@@ -216,9 +216,7 @@ describe('download resource limits', () => {
           message: '服务器处理文件失败，请稍后重新创建任务。',
         },
       });
-      await vi.waitFor(() =>
-        expect(harness.readWorkerStderr()).toContain('download cleanup failed'),
-      );
+      await vi.waitFor(() => expect(harness.readWorkerStderr()).toContain('task.cleanup_failed'));
       expect(harness.readWorkerStderr()).not.toContain(harness.downloadsDirectory);
       expect(harness.readWorkerStderr()).not.toContain('f.video.weibocdn.com');
     } finally {

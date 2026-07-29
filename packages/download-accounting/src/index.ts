@@ -90,7 +90,9 @@ export interface DownloadAccountingStore {
   commitAdmission(taskId: string): Promise<void>;
   getExpiredAdmissions(now: number, limit: number): Promise<string[]>;
   getQuota(clientIp: string, now: number): Promise<DownloadQuota>;
+  getRecoveryTaskIds(): Promise<string[]>;
   getStorageCapacity(measuredDirectoryBytes: number): Promise<DownloadStorageCapacity>;
+  getTaskState(taskId: string): Promise<'active' | 'pending' | 'queued' | 'settled' | null>;
   invalidateArtifact(cacheKey: string, storageTaskId: string): Promise<void>;
   markActive(taskId: string): Promise<void>;
   prepareSourceCancellation(cacheKey: string, taskId: string): Promise<boolean>;
@@ -110,6 +112,13 @@ export interface DownloadAccountingStore {
 
 interface RedisLike {
   eval(script: string, numberOfKeys: number, ...args: Array<number | string>): Promise<unknown>;
+  scan(
+    cursor: string,
+    match: 'MATCH',
+    pattern: string,
+    count: 'COUNT',
+    size: number,
+  ): Promise<[string, string[]]>;
 }
 
 const ADMIT_SCRIPT = `
@@ -358,6 +367,10 @@ return {
 }
 `;
 
+const READ_TASK_STATE_SCRIPT = `
+return redis.call('HGET', KEYS[1], 'state')
+`;
+
 export function createRedisDownloadAccountingStore(
   redis: RedisLike,
   prefix = 'download-accounting',
@@ -454,6 +467,18 @@ export function createRedisDownloadAccountingStore(
         window.resetsAt,
       );
     },
+    async getRecoveryTaskIds() {
+      const [taskKeys, storageKeys] = await Promise.all([
+        scanKeys(redis, `${prefix}:task:*`),
+        scanKeys(redis, `${prefix}:storage:task:*`),
+      ]);
+      return [
+        ...new Set([
+          ...taskKeys.map((key) => key.slice(`${prefix}:task:`.length)),
+          ...storageKeys.map((key) => key.slice(`${prefix}:storage:task:`.length)),
+        ]),
+      ];
+    },
     async getStorageCapacity(measuredDirectoryBytes) {
       const raw = rawValues(
         await redis.eval(READ_STORAGE_CAPACITY_SCRIPT, 2, storedStorageKey, reservedStorageKey),
@@ -463,6 +488,12 @@ export function createRedisDownloadAccountingStore(
         reservedBytes: Number(raw[1] ?? 0),
         storedBytes: Number(raw[0] ?? 0),
       });
+    },
+    async getTaskState(taskId) {
+      const raw = await redis.eval(READ_TASK_STATE_SCRIPT, 1, taskKey(taskId));
+      return raw === 'active' || raw === 'pending' || raw === 'queued' || raw === 'settled'
+        ? raw
+        : null;
     },
     async invalidateArtifact(cacheKey, storageTaskId) {
       await redis.eval(INVALIDATE_ARTIFACT_SCRIPT, 1, artifactKey(cacheKey), storageTaskId);
@@ -552,6 +583,17 @@ export function createRedisDownloadAccountingStore(
       TASK_TTL_SECONDS,
     );
   }
+}
+
+async function scanKeys(redis: RedisLike, pattern: string): Promise<string[]> {
+  const keys: string[] = [];
+  let cursor = '0';
+  do {
+    const [nextCursor, page] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+    keys.push(...page);
+    cursor = nextCursor;
+  } while (cursor !== '0');
+  return keys;
 }
 
 function createAdmissionCommand(input: {

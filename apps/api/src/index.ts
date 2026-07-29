@@ -8,6 +8,7 @@ import {
   parseOptionalPositiveNumber,
 } from '@ifnet/download-accounting';
 import { createStoragePressureInspector } from '@ifnet/download-accounting/storage-pressure';
+import { createStructuredLogger } from '@ifnet/observability';
 
 import { buildApp } from './app.js';
 import { createBullDownloadTaskService } from './download/task-service.js';
@@ -23,10 +24,17 @@ const heartbeatKey = process.env.WORKER_HEARTBEAT_KEY ?? 'worker:heartbeat';
 const heartbeatMaxAgeMs = Number(process.env.WORKER_HEARTBEAT_MAX_AGE_MS ?? '15000');
 const previewTokenSecret =
   process.env.PREVIEW_TOKEN_SECRET || randomBytes(32).toString('base64url');
+const observability = createStructuredLogger({ service: 'api' });
 
 const redis = new Redis(redisUrl, {
   connectTimeout: 2_000,
   maxRetriesPerRequest: 1,
+});
+redis.on('error', (error) => {
+  observability.error('redis.connection_error', {
+    errorCode: 'code' in error && typeof error.code === 'string' ? error.code : 'unknown',
+    errorName: error.name,
+  });
 });
 const externalServices = createProductionExternalServices();
 const storagePressure = createStoragePressureInspector(downloadsDirectory, externalServices.now, {
@@ -38,6 +46,7 @@ const downloadTasks = createBullDownloadTaskService(redis, {
   accounting,
   downloadsDirectory,
   now: externalServices.now,
+  observability,
   storagePressure,
 });
 const app = buildApp({
@@ -52,13 +61,14 @@ const app = buildApp({
   }),
   externalServices,
   downloadTasks,
-  logger: true,
+  logIpSecret: previewTokenSecret,
+  observability,
   previewProtection: createRedisPreviewProtectionStore(redis),
   previewTokenSecret,
 });
 
 async function shutdown(signal: string): Promise<void> {
-  app.log.info({ signal }, 'shutting down API');
+  observability.info('api.shutting_down', { signal });
   await app.close();
   await redis.quit();
   process.exit(0);
@@ -69,8 +79,11 @@ process.once('SIGTERM', () => void shutdown('SIGTERM'));
 
 try {
   await app.listen({ host, port });
+  observability.info('api.started', { port });
 } catch (error) {
-  app.log.error(error, 'failed to start API');
+  observability.error('api.start_failed', {
+    errorName: error instanceof Error ? error.name : 'unknown',
+  });
   redis.disconnect();
   process.exit(1);
 }

@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 
 import type { PreviewQuota, PreviewSuccessResponse, ReadyHealthResponse } from '@ifnet/contracts';
+import { fingerprintIp, noopLogger, type StructuredLogger } from '@ifnet/observability';
 
 import type { ExternalServices } from './runtime/external-services.js';
 import type { DownloadTaskService } from './download/task-service.js';
@@ -26,15 +27,19 @@ import { PreviewTokenError, verifyPreviewToken } from './preview/preview-token.j
 export interface AppDependencies {
   checkReadiness: () => Promise<ReadyHealthResponse['checks']>;
   externalServices: ExternalServices;
-  logger?: boolean;
+  logIpSecret?: string;
+  observability?: StructuredLogger;
   downloadTasks?: DownloadTaskService;
   previewProtection?: PreviewProtectionStore;
   previewTokenSecret?: string;
 }
 
 export function buildApp(dependencies: AppDependencies): FastifyInstance {
-  const app = Fastify({ logger: dependencies.logger ?? false, trustProxy: 1 });
+  const app = Fastify({ logger: false, trustProxy: 1 });
   const previewProtection = dependencies.previewProtection ?? createMemoryPreviewProtectionStore();
+  const observability = dependencies.observability ?? noopLogger;
+  const logIpSecret = dependencies.logIpSecret ?? 'development-log-ip-secret';
+  const clientIpHash = (ip: string) => fingerprintIp(ip, logIpSecret);
   app.decorate('externalServices', dependencies.externalServices);
 
   if (dependencies.downloadTasks) {
@@ -54,8 +59,9 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
       checks = await dependencies.checkReadiness();
     } catch {
       checks = {
+        disk: { status: 'unavailable' },
+        downloads: { status: 'unavailable' },
         redis: { status: 'unavailable' },
-        storage: { status: 'unavailable' },
         worker: { status: 'unavailable' },
       };
     }
@@ -74,6 +80,11 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
     if (!quota.allowed) {
       const minuteLimited = quota.limit === 'minute';
       const retryAfterSeconds = quota.retryAfterSeconds ?? 1;
+      observability.warn('preview.rate_limited', {
+        clientIpHash: clientIpHash(request.ip),
+        limit: minuteLimited ? 'minute' : 'daily',
+        retryAfterSeconds,
+      });
       return reply
         .header('Retry-After', String(retryAfterSeconds))
         .code(429)
@@ -114,6 +125,9 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
       acquisition = await previewProtection.tryAcquireResolution(cacheKey, leaseId, currentTime);
     }
     if (acquisition !== 'acquired') {
+      observability.warn('preview.capacity_rejected', {
+        clientIpHash: clientIpHash(request.ip),
+      });
       return reply
         .header('Retry-After', '1')
         .code(503)
@@ -161,6 +175,9 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
         timedOut,
       ]).finally(() => clearTimeout(timeout));
       if (!result) {
+        observability.warn('preview.timed_out', {
+          clientIpHash: clientIpHash(request.ip),
+        });
         return reply.code(504).send({
           error: {
             code: 'PREVIEW_TIMEOUT',
@@ -198,6 +215,10 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
         now,
         preview,
       });
+      observability.info('task.created', {
+        clientIpHash: clientIpHash(request.ip),
+        taskId: task.taskId,
+      });
       return reply.code(201).send(task);
     } catch (error) {
       if (error instanceof PreviewTokenError) {
@@ -210,8 +231,16 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
         });
       }
       if (error instanceof DownloadAdmissionError) {
+        observability.warn('task.admission_rejected', {
+          clientIpHash: clientIpHash(request.ip),
+          limit: error.decision.limit,
+        });
         return sendDownloadAdmissionError(reply, error);
       }
+      observability.error('task.creation_failed', {
+        clientIpHash: clientIpHash(request.ip),
+        errorName: error instanceof Error ? error.name : 'unknown',
+      });
       return sendDownloadUnavailable(reply);
     }
   });
@@ -272,11 +301,13 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
     });
     if (!result) return sendTaskUnauthorized(reply);
     if (result === 'not-cancellable') {
+      observability.warn('task.cancel_rejected', { taskId: request.params.taskId });
       return reply.code(409).send({
         error: { code: 'TASK_NOT_CANCELLABLE', message: '当前任务状态不允许取消。' },
       });
     }
     if (result === 'cancellation-pending') {
+      observability.warn('task.cancel_pending', { taskId: request.params.taskId });
       return reply.code(503).send({
         error: {
           code: 'TASK_CANCELLATION_PENDING',
@@ -284,6 +315,7 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
         },
       });
     }
+    observability.info('task.cancelled', { taskId: request.params.taskId });
     return reply.code(200).send(result);
   });
 

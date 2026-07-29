@@ -13,8 +13,9 @@ describe('health HTTP API', () => {
   it('reports that the API process is alive', async () => {
     const app = buildApp({
       checkReadiness: async () => ({
+        disk: { status: 'ok' },
+        downloads: { status: 'ok' },
         redis: { status: 'ok' },
-        storage: { status: 'ok' },
         worker: { status: 'ok' },
       }),
       externalServices: createFailClosedExternalServices(),
@@ -27,11 +28,12 @@ describe('health HTTP API', () => {
     expect(response.json()).toEqual({ status: 'ok', service: 'api' });
   });
 
-  it('reports ready when Redis, storage, and the worker are available', async () => {
+  it('reports ready when Redis, downloads, disk admission, and the worker are available', async () => {
     const app = buildApp({
       checkReadiness: async () => ({
+        disk: { status: 'ok' },
+        downloads: { status: 'ok' },
         redis: { status: 'ok' },
-        storage: { status: 'ok' },
         worker: { status: 'ok' },
       }),
       externalServices: createFailClosedExternalServices(),
@@ -44,8 +46,9 @@ describe('health HTTP API', () => {
     expect(response.json()).toEqual({
       status: 'ready',
       checks: {
+        disk: { status: 'ok' },
+        downloads: { status: 'ok' },
         redis: { status: 'ok' },
-        storage: { status: 'ok' },
         worker: { status: 'ok' },
       },
     });
@@ -66,8 +69,9 @@ describe('health HTTP API', () => {
     expect(response.json()).toEqual({
       status: 'not_ready',
       checks: {
+        disk: { status: 'unavailable' },
+        downloads: { status: 'unavailable' },
         redis: { status: 'unavailable' },
-        storage: { status: 'unavailable' },
         worker: { status: 'unavailable' },
       },
     });

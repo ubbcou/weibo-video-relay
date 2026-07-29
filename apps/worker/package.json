@@ -12,6 +12,7 @@
   "dependencies": {
     "@ifnet/contracts": "workspace:*",
     "@ifnet/download-accounting": "workspace:*",
+    "@ifnet/observability": "workspace:*",
     "bullmq": "^5.81.2",
     "ioredis": "^5.11.1"
   }

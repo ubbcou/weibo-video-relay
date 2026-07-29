@@ -17,6 +17,9 @@ if (outputFlag < 0 || !outputPath || !mediaUrl) {
 if (process.env.FAKE_PROCESS_LOG) {
   await appendFile(process.env.FAKE_PROCESS_LOG, `download:start:${outputPath}\n`);
 }
+if (process.env.FAKE_PROCESS_PID_FILE) {
+  await writeFile(process.env.FAKE_PROCESS_PID_FILE, String(process.pid));
+}
 let startedAttempts = 1;
 if (process.env.FAKE_PROCESS_LOG) {
   const log = await readFile(process.env.FAKE_PROCESS_LOG, 'utf8');
@@ -65,7 +68,8 @@ if (process.env.FAKE_DOWNLOAD_GROW_TO_BYTES) {
 
 if (
   process.env.FAKE_DOWNLOAD_HANG === '1' ||
-  startedAttempts <= Number(process.env.FAKE_DOWNLOAD_HANG_ATTEMPTS ?? '0')
+  (startedAttempts >= Number(process.env.FAKE_DOWNLOAD_HANG_FROM_ATTEMPT ?? '1') &&
+    startedAttempts <= Number(process.env.FAKE_DOWNLOAD_HANG_ATTEMPTS ?? '0'))
 ) {
   await delay(Number(process.env.FAKE_DOWNLOAD_HANG_MS ?? '60000'));
 }

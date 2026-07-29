@@ -83,7 +83,8 @@ export async function createJobSnapshot(input: {
   taskId: string;
 }): Promise<DownloadTaskResponse> {
   const maxAttempts = input.job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS;
-  const attempt = getAttempt(input.job.attemptsMade, maxAttempts);
+  const attemptsMade = input.job.attemptsMade + input.job.stalledCounter;
+  const attempt = getAttempt(attemptsMade, maxAttempts);
   if (input.state === 'completed' && input.job.returnvalue) {
     const artifact = artifactFromJob(input.job)!;
     return createArtifactSnapshot({
@@ -99,12 +100,9 @@ export async function createJobSnapshot(input: {
   }
   if (input.state === 'completed') return createMissingSourceSnapshot(input.job.data, input.now);
   if (input.state === 'failed') {
-    if (
-      input.job.failedReason === 'DOWNLOAD_UPSTREAM_FAILURE' &&
-      input.job.attemptsMade < maxAttempts
-    ) {
+    if (input.job.failedReason === 'DOWNLOAD_UPSTREAM_FAILURE' && attemptsMade < maxAttempts) {
       return {
-        attempt: getAttempt(input.job.attemptsMade, maxAttempts),
+        attempt: getAttempt(attemptsMade, maxAttempts),
         canCancel: true,
         maxAttempts,
         queuePosition: await getQueuePosition(
@@ -117,7 +115,7 @@ export async function createJobSnapshot(input: {
       };
     }
     return {
-      attempt: getFinishedAttempt(input.job.attemptsMade, maxAttempts),
+      attempt: getFinishedAttempt(attemptsMade, maxAttempts),
       canCancel: false,
       error: downloadFailure(input.job.failedReason),
       maxAttempts,
@@ -156,7 +154,7 @@ export function cancelledSnapshotFromJob(
 ): DownloadTaskResponse {
   const maxAttempts = job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS;
   return createCancelledSnapshot({
-    attempt: getFinishedAttempt(job.attemptsMade, maxAttempts),
+    attempt: getFinishedAttempt(job.attemptsMade + job.stalledCounter, maxAttempts),
     maxAttempts,
     taskId: job.data.taskId,
   });

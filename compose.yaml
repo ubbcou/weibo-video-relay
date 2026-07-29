@@ -23,6 +23,7 @@ services:
       interval: 10s
       timeout: 3s
       retries: 3
+      start_period: 10s
 
   api:
     build:
@@ -45,16 +46,12 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test:
-        [
-          'CMD',
-          'node',
-          '-e',
-          "fetch('http://127.0.0.1:3000/api/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
-        ]
+      test: ['CMD', 'node', 'apps/api/dist/healthcheck.js', '--terminate-unresponsive']
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 15s
+    stop_grace_period: 20s
 
   worker:
     build:
@@ -77,22 +74,34 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ['CMD', 'node', 'apps/worker/dist/healthcheck.js']
+      test: ['CMD', 'node', 'apps/worker/dist/healthcheck.js', '--terminate-unhealthy']
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 15s
+    stop_grace_period: 20s
 
   redis:
     image: redis:7.4-alpine
-    command: ['redis-server', '--appendonly', 'yes']
+    command:
+      [
+        'redis-server',
+        '--appendonly',
+        'yes',
+        '--appendfsync',
+        'everysec',
+        '--aof-use-rdb-preamble',
+        'yes',
+      ]
     restart: unless-stopped
     volumes:
       - redis-data:/data
     healthcheck:
-      test: ['CMD', 'redis-cli', 'ping']
+      test: ['CMD-SHELL', 'timeout 2 redis-cli ping | grep -qx PONG || { kill -TERM 1; exit 1; }']
       interval: 5s
       timeout: 3s
       retries: 10
+      start_period: 5s
 
 volumes:
   downloads:

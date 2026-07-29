@@ -35,6 +35,9 @@ importers:
       '@ifnet/download-accounting':
         specifier: workspace:*
         version: link:../../packages/download-accounting
+      '@ifnet/observability':
+        specifier: workspace:*
+        version: link:../../packages/observability
       bullmq:
         specifier: ^5.81.2
         version: 5.81.2
@@ -81,6 +84,9 @@ importers:
       '@ifnet/download-accounting':
         specifier: workspace:*
         version: link:../../packages/download-accounting
+      '@ifnet/observability':
+        specifier: workspace:*
+        version: link:../../packages/observability
       bullmq:
         specifier: ^5.81.2
         version: 5.81.2
@@ -95,6 +101,8 @@ importers:
       '@ifnet/contracts':
         specifier: workspace:*
         version: link:../contracts
+
+  packages/observability: {}
 
 packages:
 

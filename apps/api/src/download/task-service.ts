@@ -30,6 +30,7 @@ import {
   type StoragePressureInspector,
   type StoragePressureSnapshot,
 } from '@ifnet/download-accounting/storage-pressure';
+import { noopLogger, type StructuredLogger } from '@ifnet/observability';
 
 import type { PreviewTokenPayload } from '../preview/preview-token.js';
 import {
@@ -102,6 +103,7 @@ export interface DownloadTaskServiceOptions {
   cleanupIntervalMs?: number;
   downloadsDirectory?: string;
   now?: () => number;
+  observability?: StructuredLogger;
   pressureCheckIntervalMs?: number;
   queueName?: string;
   storagePressure?: StoragePressureInspector;
@@ -117,6 +119,7 @@ export function createBullDownloadTaskService(
   const queue = new Queue<DownloadJobData, DownloadJobResult, 'download'>(queueName, {
     connection: redis,
   });
+  const observability = options.observability ?? noopLogger;
   let reconciliationTimer: ReturnType<typeof setInterval> | undefined;
   let cleanupTimer: ReturnType<typeof setInterval> | undefined;
   let pressureTimer: ReturnType<typeof setInterval> | undefined;
@@ -151,12 +154,54 @@ export function createBullDownloadTaskService(
       accounting,
       downloadsDirectory: options.downloadsDirectory,
       now: now(),
+      onEvent: (event, fields) => observability.info(event, fields),
       queue,
       redis,
     }).finally(() => {
       cleanup = undefined;
     });
     return cleanup;
+  };
+
+  const reconcileRecoveredState = async (): Promise<void> => {
+    const taskIds = await accounting.getRecoveryTaskIds();
+    let recovered = 0;
+    for (const taskId of taskIds) {
+      const [accountingState, job] = await Promise.all([
+        accounting.getTaskState(taskId),
+        queue.getJob(taskId),
+      ]);
+      if (!job) {
+        if (accountingState === 'pending') continue;
+        if (accountingState === 'active' || accountingState === 'queued') {
+          await accounting.settleFailed(taskId);
+        } else {
+          await accounting.releaseStorage(taskId);
+        }
+        observability.warn('recovery.missing_queue_job', { accountingState, taskId });
+        recovered += 1;
+        continue;
+      }
+
+      const state = await job.getState();
+      if (state === 'completed' && job.returnvalue) {
+        const artifact = artifactFromJob(job)!;
+        if (await artifactFileExists(options.downloadsDirectory, artifact)) {
+          await accounting.settleCompleted(taskId, artifact);
+        } else {
+          await accounting.releaseStorage(taskId);
+        }
+      } else if (state === 'failed') {
+        await accounting.settleFailed(taskId);
+      } else {
+        await accounting.commitAdmission(taskId);
+      }
+      recovered += 1;
+    }
+    observability.info('recovery.accounting_reconciled', {
+      recoveredTasks: recovered,
+      trackedTasks: taskIds.length,
+    });
   };
 
   return {
@@ -322,6 +367,10 @@ export function createBullDownloadTaskService(
           await saveReusedTask(redis, reusedTask);
           await accounting.commitAdmission(taskId);
           await accounting.settleReused(taskId);
+          observability.info('task.reused', {
+            sourceTaskId: reusedTask.sourceTaskId,
+            taskId,
+          });
         } catch (error) {
           await deleteReusedTask(redis, taskId);
           await accounting.releaseReuseFollower(reusedTask.sourceTaskId, taskId);
@@ -371,6 +420,7 @@ export function createBullDownloadTaskService(
           },
         );
         await accounting.commitAdmission(taskId);
+        observability.info('task.queued', { taskId });
       } catch (error) {
         let queuedJob: Job<DownloadJobData, DownloadJobResult, 'download'> | undefined;
         try {
@@ -434,18 +484,23 @@ export function createBullDownloadTaskService(
       }
       const cancellation = await getAuthorizedCancellation(redis, input);
       const state = await job.getState();
+      let snapshotJob = job;
+      if (state === 'failed') {
+        await accounting.settleFailed(input.taskId);
+        snapshotJob = (await getAuthorizedJob(queue, input)) ?? job;
+      }
       if (
         cancellation &&
         ((await hasCancellationAck(redis, input.taskId)) ||
-          (state === 'failed' && job.failedReason === 'TASK_CANCELLED'))
+          (state === 'failed' && snapshotJob.failedReason === 'TASK_CANCELLED'))
       ) {
-        return cancelledSnapshotFromJob(job);
+        return cancelledSnapshotFromJob(snapshotJob);
       }
 
       return createJobSnapshot({
         cancellation: Boolean(cancellation),
         downloadsDirectory: options.downloadsDirectory,
-        job,
+        job: snapshotJob,
         now: input.now,
         queue,
         redis,
@@ -457,6 +512,7 @@ export function createBullDownloadTaskService(
       await queue.setGlobalConcurrency(1);
       await queue.waitUntilReady();
       await reconcileExpiredAdmissions();
+      await reconcileRecoveredState();
       await reconcileFiles();
       if (inspectStoragePressure) {
         const monitorPressure = async (): Promise<void> => {

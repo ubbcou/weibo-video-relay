@@ -57,8 +57,9 @@ describe('HTTP acceptance harness', () => {
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({
       checks: {
+        disk: { status: 'ok' },
+        downloads: { status: 'ok' },
         redis: { status: 'ok' },
-        storage: { status: 'ok' },
         worker: { status: 'ok' },
       },
       status: 'ready',

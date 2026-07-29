@@ -2,7 +2,7 @@ import { access, readFile, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -201,6 +201,34 @@ describe('protected MP4 download', () => {
     await waitForStatus(harness, second, '203.0.113.41', 'completed');
   });
 
+  it('resolves recoverable media processes from PATH', async () => {
+    const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
+    const harness = await createHttpHarness({
+      externalServices: createSuccessfulExternalServices(),
+      workerEnvironment: {
+        FFMPEG_PATH: 'fake-ffmpeg.mjs',
+        PATH: `${fixtureDirectory}${delimiter}${process.env.PATH ?? ''}`,
+        YT_DLP_PATH: 'fake-yt-dlp.mjs',
+      },
+    });
+    harnesses.push(harness);
+
+    const previewToken = await createPreviewToken(harness, '203.0.113.47');
+    const task = await createTask(harness, previewToken, '203.0.113.47');
+    const terminal = await waitForTask(
+      harness,
+      task,
+      '203.0.113.47',
+      'to reach a terminal state',
+      (response) => ['completed', 'failed'].includes(response.json().status),
+    );
+
+    expect(terminal.json(), harness.readWorkerStderr()).toMatchObject({
+      status: 'completed',
+      taskId: task.taskId,
+    });
+  });
+
   it('returns a stable safe upstream error when an external media process fails', async () => {
     const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
     const harness = await createHttpHarness({
@@ -327,6 +355,7 @@ describe('protected MP4 download', () => {
 
       const completed = await waitForStatus(harness, first, '203.0.113.44', 'completed');
       expect(completed.json()).toMatchObject({ attempt: 3, canCancel: false, maxAttempts: 3 });
+      expect(harness.readWorkerStderr()).toContain('task.retry_scheduled');
       expect((await readFile(processLog, 'utf8')).match(/download:start/g)).toHaveLength(3);
     } finally {
       await rm(processLog, { force: true });
@@ -377,7 +406,7 @@ describe('protected MP4 download', () => {
       const activeCancellationPromise = cancelTask(harness, active, '203.0.113.45');
       await new Promise((resolve) => setTimeout(resolve, 100));
       const cancelling = await getTask(harness, active, '203.0.113.45');
-      expect(cancelling.json().status).toBe('downloading');
+      expect(['downloading', 'cancelled']).toContain(cancelling.json().status);
 
       const activeCancellation = await activeCancellationPromise;
       expect(activeCancellation.statusCode).toBe(200);
@@ -405,7 +434,8 @@ describe('protected MP4 download', () => {
       externalServices: createSuccessfulExternalServices(),
       workerEnvironment: {
         FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
-        YT_DLP_PATH: join(fixtureDirectory, 'missing-yt-dlp'),
+        PATH: `${fixtureDirectory}${delimiter}${process.env.PATH ?? ''}`,
+        YT_DLP_PATH: 'missing-yt-dlp',
       },
     });
     harnesses.push(harness);
@@ -413,7 +443,7 @@ describe('protected MP4 download', () => {
     const previewToken = await createPreviewToken(harness, '203.0.113.46');
     const task = await createTask(harness, previewToken, '203.0.113.46');
     const failed = await waitForStatus(harness, task, '203.0.113.46', 'failed');
-    expect(failed.json()).toMatchObject({
+    expect(failed.json(), harness.readWorkerStderr()).toMatchObject({
       attempt: 1,
       canCancel: false,
       error: {

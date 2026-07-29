@@ -61,8 +61,9 @@ describe('runtime readiness through the HTTP boundary', () => {
     expect(response.statusCode).toBe(503);
     expect(response.json()).toEqual({
       checks: {
+        disk: { status: 'ok' },
+        downloads: { status: 'ok' },
         redis: { status: 'ok' },
-        storage: { status: 'ok' },
         worker: { message: 'Worker heartbeat is stale', status: 'unavailable' },
       },
       status: 'not_ready',
@@ -85,8 +86,9 @@ describe('runtime readiness through the HTTP boundary', () => {
     expect(response.statusCode).toBe(503);
     expect(response.json()).toEqual({
       checks: {
+        disk: { status: 'ok' },
+        downloads: { status: 'ok' },
         redis: { message: 'Redis is unavailable', status: 'unavailable' },
-        storage: { status: 'ok' },
         worker: { status: 'ok' },
       },
       status: 'not_ready',
@@ -110,8 +112,9 @@ describe('runtime readiness through the HTTP boundary', () => {
     expect(response.statusCode).toBe(503);
     expect(response.json()).toEqual({
       checks: {
+        disk: { status: 'ok' },
+        downloads: { message: 'Download directory is unavailable', status: 'unavailable' },
         redis: { status: 'ok' },
-        storage: { message: 'Download storage is unavailable', status: 'unavailable' },
         worker: { status: 'ok' },
       },
       status: 'not_ready',
@@ -147,7 +150,8 @@ describe('runtime readiness through the HTTP boundary', () => {
     expect(ready.statusCode).toBe(503);
     expect(ready.json()).toMatchObject({
       checks: {
-        storage: { message: 'Download storage is under pressure', status: 'unavailable' },
+        disk: { message: 'Disk admission is degraded', status: 'unavailable' },
+        downloads: { status: 'ok' },
       },
       status: 'not_ready',
     });
@@ -183,7 +187,8 @@ describe('runtime readiness through the HTTP boundary', () => {
     expect(response.statusCode).toBe(503);
     expect(response.json()).toMatchObject({
       checks: {
-        storage: { message: 'Download storage is under pressure', status: 'unavailable' },
+        disk: { message: 'Disk admission is degraded', status: 'unavailable' },
+        downloads: { status: 'ok' },
       },
       status: 'not_ready',
     });

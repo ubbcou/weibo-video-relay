@@ -34,10 +34,10 @@ export function createReadinessCheck(options: ReadinessOptions): () => Promise<C
     options.storagePressure ?? createStoragePressureInspector(options.downloadsDirectory, now);
 
   return async () => {
-    const [redis, storage, worker] = await Promise.all([
+    const [redis, downloads, disk, worker] = await Promise.all([
       checkRedis(options.redis),
-      checkStorage(
-        options.downloadsDirectory,
+      checkDownloads(options.downloadsDirectory),
+      checkDisk(
         storagePressure,
         options.getStorageCapacity ??
           (async (measuredDirectoryBytes) =>
@@ -50,7 +50,7 @@ export function createReadinessCheck(options: ReadinessOptions): () => Promise<C
       checkWorker(options.redis, options.heartbeatKey, options.heartbeatMaxAgeMs, now),
     ]);
 
-    return { redis, storage, worker };
+    return { disk, downloads, redis, worker };
   };
 }
 
@@ -63,22 +63,29 @@ async function checkRedis(redis: ReadinessRedis): Promise<Checks['redis']> {
   }
 }
 
-async function checkStorage(
-  downloadsDirectory: string,
-  storagePressure: StoragePressureInspector,
-  getStorageCapacity: (measuredDirectoryBytes: number) => Promise<DownloadStorageCapacity>,
-): Promise<Checks['storage']> {
+async function checkDownloads(downloadsDirectory: string): Promise<Checks['downloads']> {
   try {
     await mkdir(downloadsDirectory, { recursive: true });
     await access(downloadsDirectory, constants.R_OK | constants.W_OK);
+    return { status: 'ok' };
+  } catch {
+    return { status: 'unavailable', message: 'Download directory is unavailable' };
+  }
+}
+
+async function checkDisk(
+  storagePressure: StoragePressureInspector,
+  getStorageCapacity: (measuredDirectoryBytes: number) => Promise<DownloadStorageCapacity>,
+): Promise<Checks['disk']> {
+  try {
     const pressure = await storagePressure();
     const capacity = await getStorageCapacity(pressure.directoryBytes);
     if (pressure.level !== 'normal' || capacity.full) {
-      return { status: 'unavailable', message: 'Download storage is under pressure' };
+      return { status: 'unavailable', message: 'Disk admission is degraded' };
     }
     return { status: 'ok' };
   } catch {
-    return { status: 'unavailable', message: 'Download storage is unavailable' };
+    return { status: 'unavailable', message: 'Disk state is unavailable' };
   }
 }
 

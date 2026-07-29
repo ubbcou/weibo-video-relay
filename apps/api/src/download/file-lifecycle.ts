@@ -47,6 +47,7 @@ export async function reconcileDownloadFiles(input: {
   accounting: Pick<DownloadAccountingStore, 'invalidateArtifact' | 'releaseStorage'>;
   downloadsDirectory: string;
   now: number;
+  onEvent?: (event: string, fields?: Readonly<Record<string, unknown>>) => void;
   queue: DownloadQueue;
   redis: Redis;
 }): Promise<void> {
@@ -79,6 +80,7 @@ export async function reconcileDownloadFiles(input: {
     }
     await rm(resolve(input.downloadsDirectory, entry.name), { force: true, recursive: true });
     await input.accounting.releaseStorage(entry.name);
+    input.onEvent?.('file.orphan_removed');
   }
 }
 
@@ -118,6 +120,7 @@ async function expireArtifact(
     ),
     input.accounting.releaseStorage(artifact.storageTaskId),
   ]);
+  input.onEvent?.('artifact.expired', { taskId: job.data.taskId });
 }
 
 function expiredKey(taskId: string): string {

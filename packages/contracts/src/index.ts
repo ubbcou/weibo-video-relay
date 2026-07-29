@@ -11,8 +11,9 @@ export interface LiveHealthResponse {
 export interface ReadyHealthResponse {
   status: 'ready' | 'not_ready';
   checks: {
+    disk: HealthCheckResult;
+    downloads: HealthCheckResult;
     redis: HealthCheckResult;
-    storage: HealthCheckResult;
     worker: HealthCheckResult;
   };
 }
@@ -175,6 +176,7 @@ export const DOWNLOAD_CANCEL_KEY_PREFIX = 'download:cancelled:';
 export const DOWNLOAD_CANCEL_ACK_KEY_PREFIX = 'download:cancelled:ack:';
 export const DOWNLOAD_EXPIRED_KEY_PREFIX = 'download:expired:';
 export const DOWNLOAD_OWNER_CANCEL_KEY_PREFIX = 'download:owner-cancelled:';
+export const DOWNLOAD_PROCESS_KEY_PREFIX = 'download:process:';
 export const DOWNLOAD_REUSED_TASK_KEY_PREFIX = 'download:reused-task:';
 export const DOWNLOAD_MAX_ATTEMPTS = 3;
 export const DOWNLOAD_MAX_FILE_BYTES = 500 * 1024 * 1024;

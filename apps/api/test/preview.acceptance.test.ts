@@ -36,8 +36,9 @@ function createApp(
   };
   const app = buildApp({
     checkReadiness: async () => ({
+      disk: { status: 'ok' },
+      downloads: { status: 'ok' },
       redis: { status: 'ok' },
-      storage: { status: 'ok' },
       worker: { status: 'ok' },
     }),
     externalServices,
