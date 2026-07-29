@@ -13,7 +13,7 @@
 - [x] Docker Compose 为 Nginx、API、Redis 和 Worker 设置适合 2 核 4 GB 主机的 CPU、内存、日志和重启限制。
 - [x] 下载目录、Redis AOF 和必要配置使用明确的持久卷，重新部署不会误删仍有效文件或队列状态。
 - [x] 生产密钥、Token 签名密钥和环境变量不进入 Git 仓库，并有可操作的生成、轮换和备份说明。
-- [ ] GitHub CI 在提交和合并请求上执行格式检查、类型检查、构建、自动化测试和 Docker 配置校验。
+- [x] GitHub CI 在提交和合并请求上执行格式检查、类型检查、构建、自动化测试和 Docker 配置校验。
 - [x] 部署文档包含首次部署、版本升级、数据库无关的状态备份、回滚、日志查看和健康检查命令。
 - [ ] 从公网验证内部端口不可达、错误 Host 被拒绝、HTTPS 正常、授权下载支持 Range，且健康检查与页面状态一致。
 
@@ -31,3 +31,8 @@
   推送 GHCR 的 app/edge 镜像；`production` Environment 通过固定 Host Key SSH 到生产机，使用
   作业短期 `GITHUB_TOKEN` 拉取提交 SHA 镜像并执行部署。工作流不会覆盖已经存在的 SHA 镜像；
   默认只有 `v*` 标签或 main 上手工运行会发布，普通 push/PR 只验证。
+- 2026-07-29：已创建公开仓库 `ubbcou/weibo-video-relay` 和 GitHub `production` Environment；
+  Environment 仅接受 `main` 分支及 `v*` 标签，5 个 SSH Secret 与部署路径 Variable 已配置。
+  维护者通过可信通道确认服务器 ED25519 Host Key，严格主机校验已启用。GitHub Actions
+  [30433228769](https://github.com/ubbcou/weibo-video-relay/actions/runs/30433228769) 已通过完整验证。
+  首次发布仍等待服务器创建 `wbdeploy` 用户、安装 Actions 公钥和生产配置，以及 DNS 切换。

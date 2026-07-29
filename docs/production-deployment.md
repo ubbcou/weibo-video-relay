@@ -82,8 +82,8 @@ sed -i "s|^PREVIEW_TOKEN_SECRET=.*|PREVIEW_TOKEN_SECRET=$new_secret|" .env.produ
 保持为干净的 Git checkout；`.env.production` 被 Git 忽略，不受切换版本影响：
 
 ```bash
-sudo install -d -o <DEPLOY_USER> -g <DEPLOY_USER> /opt/wb-ifnet
-sudo -u <DEPLOY_USER> git clone <GITHUB_REPOSITORY_URL> /opt/wb-ifnet/app
+sudo install -d -o wbdeploy -g wbdeploy /opt/wb-ifnet
+sudo -u wbdeploy git clone https://github.com/ubbcou/weibo-video-relay.git /opt/wb-ifnet/app
 cd /opt/wb-ifnet/app
 cp .env.production.example .env.production
 # 按上一节填写 .env.production
@@ -139,8 +139,8 @@ awk '{print "101.35.246.254 " $1 " " $2}' /etc/ssh/ssh_host_ed25519_key.pub
 
 工作流强制 `StrictHostKeyChecking=yes`，不会在运行时通过 `ssh-keyscan` 接受未知主机。
 
-建议把 Environment 的 Deployment branches and tags 限制为 `v*`，并在 GitHub 方案支持时配置
-Required reviewers。Environment 审批通过前，生产 Secrets 不会提供给部署 Job。GitHub 官方说明见
+把 Environment 的 Deployment branches and tags 限制为 `main` 分支和 `v*` 标签，并在 GitHub
+方案支持时配置 Required reviewers。Environment 审批通过前，生产 Secrets 不会提供给部署 Job。GitHub 官方说明见
 [Deployment environments](https://docs.github.com/en/actions/concepts/workflows-and-actions/deployment-environments)。
 
 自动发布只在推送 `v*` 标签时发生：
