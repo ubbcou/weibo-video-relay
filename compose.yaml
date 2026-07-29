@@ -2,17 +2,29 @@ services:
   storage-init:
     image: alpine:3.22
     command: ['chown', '-R', '1000:1000', '/data/downloads']
+    cpus: 0.10
+    mem_limit: 64m
+    pids_limit: 32
     volumes:
       - downloads:/data/downloads
     restart: 'no'
+    logging:
+      driver: local
+      options:
+        max-size: 5m
+        max-file: '2'
 
   edge:
+    image: ${EDGE_IMAGE:-ifnet-video-relay-edge}:${RELEASE_TAG:-local}
     build:
       context: .
       dockerfile: infra/nginx/Dockerfile
+    cpus: 0.25
+    mem_limit: 128m
+    pids_limit: 128
     restart: unless-stopped
     ports:
-      - '${APP_PORT:-8080}:80'
+      - '${APP_BIND_ADDRESS:-0.0.0.0}:${APP_PORT:-8080}:80'
     volumes:
       - downloads:/data/downloads:ro
     depends_on:
@@ -24,12 +36,21 @@ services:
       timeout: 3s
       retries: 3
       start_period: 10s
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: '3'
 
   api:
+    image: ${APP_IMAGE:-ifnet-video-relay-app}:${RELEASE_TAG:-local}
     build:
       context: .
       dockerfile: infra/node/Dockerfile
     command: ['node', 'apps/api/dist/index.js']
+    cpus: 0.50
+    mem_limit: 640m
+    pids_limit: 256
     restart: unless-stopped
     environment:
       DOWNLOAD_DIR: /data/downloads
@@ -52,12 +73,21 @@ services:
       retries: 5
       start_period: 15s
     stop_grace_period: 20s
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: '3'
 
   worker:
+    image: ${APP_IMAGE:-ifnet-video-relay-app}:${RELEASE_TAG:-local}
     build:
       context: .
       dockerfile: infra/node/Dockerfile
     command: ['node', 'apps/worker/dist/index.js']
+    cpus: 1.50
+    mem_limit: 1536m
+    pids_limit: 384
     restart: unless-stopped
     environment:
       REDIS_URL: redis://redis:6379
@@ -80,9 +110,17 @@ services:
       retries: 5
       start_period: 15s
     stop_grace_period: 20s
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: '3'
 
   redis:
     image: redis:7.4-alpine
+    cpus: 0.25
+    mem_limit: 640m
+    pids_limit: 128
     command:
       [
         'redis-server',
@@ -102,7 +140,14 @@ services:
       timeout: 3s
       retries: 10
       start_period: 5s
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: '3'
 
 volumes:
   downloads:
+    name: ${DOWNLOADS_VOLUME_NAME:-bang_downloads}
   redis-data:
+    name: ${REDIS_VOLUME_NAME:-bang_redis-data}

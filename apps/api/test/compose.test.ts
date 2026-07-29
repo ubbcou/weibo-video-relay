@@ -29,4 +29,46 @@ describe('Docker Compose degradation boundary', () => {
     expect(worker).toContain("'--terminate-unhealthy'");
     expect(redis).toContain('kill -TERM 1');
   });
+
+  it('only publishes the edge and bounds resources and local logs on a 2-core host', async () => {
+    const compose = await readFile(new URL('../../../compose.yaml', import.meta.url), 'utf8');
+    const edge = compose.match(/\n  edge:\n([\s\S]*?)\n  api:\n/)?.[1] ?? '';
+    const api = compose.match(/\n  api:\n([\s\S]*?)\n  worker:\n/)?.[1] ?? '';
+    const worker = compose.match(/\n  worker:\n([\s\S]*?)\n  redis:\n/)?.[1] ?? '';
+    const redis = compose.match(/\n  redis:\n([\s\S]*?)\nvolumes:\n/)?.[1] ?? '';
+
+    expect(edge).toContain('ports:');
+    for (const service of [api, worker, redis]) {
+      expect(service).not.toContain('ports:');
+      expect(service).toContain('cpus:');
+      expect(service).toContain('mem_limit:');
+      expect(service).toContain('pids_limit:');
+      expect(service).toContain('driver: local');
+      expect(service).toContain('max-size: 10m');
+      expect(service).toContain("max-file: '3'");
+    }
+    expect(worker).toContain('cpus: 1.50');
+    expect(worker).toContain('mem_limit: 1536m');
+  });
+
+  it('defines a fail-closed TLS edge, automatic renewal, required secrets, and stable volumes', async () => {
+    const [compose, nginx] = await Promise.all([
+      readFile(new URL('../../../compose.production.yaml', import.meta.url), 'utf8'),
+      readFile(new URL('../../../infra/nginx/production.conf.template', import.meta.url), 'utf8'),
+    ]);
+
+    expect(compose).toContain("'443:443'");
+    expect(compose).toContain(
+      'PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:?PREVIEW_TOKEN_SECRET is required}',
+    );
+    expect(compose).toContain('certbot/certbot:v5.2.2');
+    expect(compose).toContain('restart: unless-stopped');
+    expect(compose).toContain('letsencrypt:/etc/letsencrypt');
+    expect(nginx).toContain('listen 443 ssl default_server');
+    expect(nginx).toContain('return 444;');
+    expect(nginx).toContain('return 301 https://${APP_DOMAIN}$request_uri;');
+    expect(nginx).toContain('location /protected-downloads/');
+    expect(nginx).toContain('internal;');
+    expect(nginx).toContain('add_header Accept-Ranges bytes always;');
+  });
 });

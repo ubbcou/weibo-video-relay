@@ -6,7 +6,9 @@ test-results/
 .env
 .env.*
 !.env.example
+!.env.production.example
 data/
+backups/
 work/
 outputs/
 *.log

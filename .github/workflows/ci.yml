@@ -1,0 +1,223 @@
+name: CI and release
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.15.1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Check formatting
+        run: pnpm format:check
+
+      - name: Check types
+        run: pnpm typecheck
+
+      - name: Run unit tests
+        run: pnpm test
+
+      - name: Build applications
+        run: pnpm build
+
+      - name: Validate Docker Compose
+        run: pnpm compose:check
+
+      - name: Run Docker and HTTP acceptance tests
+        run: pnpm test:acceptance
+
+      - name: Run browser tests
+        run: pnpm test:e2e
+
+  publish:
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_prefix: ${{ steps.images.outputs.prefix }}
+      release_tag: ${{ steps.images.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Require a revision from the default branch
+        shell: bash
+        run: |
+          git fetch origin "$DEFAULT_BRANCH"
+          git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+
+      - name: Define commit-addressed image names
+        id: images
+        shell: bash
+        run: |
+          repository="${GITHUB_REPOSITORY,,}"
+          echo "prefix=ghcr.io/$repository" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        shell: bash
+        run: printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish application image
+        shell: bash
+        run: |
+          image="${IMAGE_PREFIX}-app:${GITHUB_SHA}"
+          if docker manifest inspect "$image" >/dev/null 2>&1; then
+            echo "Application image already exists: $image"
+            exit 0
+          fi
+          docker build \
+            --file infra/node/Dockerfile \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "$image" \
+            .
+          docker push "$image"
+        env:
+          IMAGE_PREFIX: ${{ steps.images.outputs.prefix }}
+
+      - name: Build and publish edge image
+        shell: bash
+        run: |
+          image="${IMAGE_PREFIX}-edge:${GITHUB_SHA}"
+          if docker manifest inspect "$image" >/dev/null 2>&1; then
+            echo "Edge image already exists: $image"
+            exit 0
+          fi
+          docker build \
+            --file infra/nginx/Dockerfile \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "$image" \
+            .
+          docker push "$image"
+        env:
+          IMAGE_PREFIX: ${{ steps.images.outputs.prefix }}
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    environment:
+      name: production
+      url: https://wb.ifnet.top
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    env:
+      DEPLOY_PATH: ${{ vars.PRODUCTION_DEPLOY_PATH }}
+      GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GHCR_USERNAME: ${{ github.actor }}
+      IMAGE_PREFIX: ${{ needs.publish.outputs.image_prefix }}
+      RELEASE_TAG: ${{ needs.publish.outputs.release_tag }}
+      SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST }}
+      SSH_KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+      SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT }}
+      SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
+      SSH_USER: ${{ secrets.PRODUCTION_SSH_USER }}
+    steps:
+      - name: Configure verified SSH access
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${SSH_HOST:?Missing PRODUCTION_SSH_HOST}"
+          : "${SSH_USER:?Missing PRODUCTION_SSH_USER}"
+          : "${SSH_PRIVATE_KEY:?Missing PRODUCTION_SSH_PRIVATE_KEY}"
+          : "${SSH_KNOWN_HOSTS:?Missing PRODUCTION_SSH_KNOWN_HOSTS}"
+          SSH_PORT="${SSH_PORT:-22}"
+          DEPLOY_PATH="${DEPLOY_PATH:-/opt/wb-ifnet/app}"
+          [[ "$SSH_HOST" =~ ^[A-Za-z0-9.-]+$ ]]
+          [[ "$SSH_USER" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]
+          [[ "$SSH_PORT" =~ ^[0-9]+$ ]]
+          [[ "$DEPLOY_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]]
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/production"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/production" "$HOME/.ssh/known_hosts"
+          ssh-keygen -y -f "$HOME/.ssh/production" >/dev/null
+          if [[ "$SSH_PORT" = 22 ]]; then
+            known_host="$SSH_HOST"
+          else
+            known_host="[$SSH_HOST]:$SSH_PORT"
+          fi
+          ssh-keygen -F "$known_host" -f "$HOME/.ssh/known_hosts" >/dev/null
+          echo "SSH_PORT=$SSH_PORT" >> "$GITHUB_ENV"
+          echo "DEPLOY_PATH=$DEPLOY_PATH" >> "$GITHUB_ENV"
+
+      - name: Authenticate production host to GHCR
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GHCR_USERNAME" =~ ^[A-Za-z0-9-]+$ ]]
+          printf '%s' "$GHCR_TOKEN" | ssh \
+            -i "$HOME/.ssh/production" \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -p "$SSH_PORT" \
+            "$SSH_USER@$SSH_HOST" \
+            "docker login ghcr.io --username '$GHCR_USERNAME' --password-stdin"
+
+      - name: Deploy commit-addressed release
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh \
+            -i "$HOME/.ssh/production" \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -p "$SSH_PORT" \
+            "$SSH_USER@$SSH_HOST" \
+            bash -se -- "$RELEASE_TAG" "$DEPLOY_PATH" "$IMAGE_PREFIX" <<'REMOTE'
+          release_tag=$1
+          deploy_path=$2
+          image_prefix=$3
+          cd "$deploy_path"
+          git fetch --tags --prune origin
+          git cat-file -e "$release_tag^{commit}"
+          git checkout --detach "$release_tag"
+          export RELEASE_TAG="$release_tag"
+          export APP_IMAGE="${image_prefix}-app"
+          export EDGE_IMAGE="${image_prefix}-edge"
+          export DEPLOY_STRATEGY=pull
+          ./scripts/deploy-production.sh
+          REMOTE

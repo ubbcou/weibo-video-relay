@@ -1,6 +1,6 @@
 # IFNET Video Relay
 
-公开微博视频下载服务的 TypeScript 单仓。当前完成 Task 10：在安全微博链接解析、受保护 MP4、资源限制和磁盘降级之上，补齐 Redis 持久化、异常恢复、分层健康状态与脱敏结构化日志。
+公开微博视频下载服务的 TypeScript 单仓。当前代码包含 Task 11 的生产部署能力：在安全微博链接解析、受保护 MP4、资源限制、磁盘降级、Redis 持久化、异常恢复和脱敏结构化日志之上，提供生产 Compose、HTTPS 自动续期、资源边界、稳定持久卷、GitHub CI 与部署运维脚本。
 
 当前页面可以解析公开微博视频，展示标题、封面、时长、最高可用画质、预计大小和剩余解析额度；确认后可创建任务、轮询排队/下载/合并状态，并在完成后下载 MP4。
 
@@ -92,4 +92,6 @@ API 启动时会对账 BullMQ、下载账本、存储预留和文件目录，释
 
 - 规格：`.scratch/weibo-video-downloader/spec.md`
 - Task：`.scratch/weibo-video-downloader/issues/`
+- 生产部署：`docs/production-deployment.md`
+- GitHub Actions：`.github/workflows/ci.yml`（`v*` 标签或手工触发发布 GHCR 镜像并部署生产环境）
 - Agent 约定：`AGENTS.md` 与 `docs/agents/`

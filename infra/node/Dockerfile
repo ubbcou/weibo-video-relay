@@ -8,7 +8,9 @@ WORKDIR /app
 
 COPY . .
 
-RUN pnpm install --frozen-lockfile \
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
+  pnpm config set store-dir /pnpm/store \
+  && pnpm install --frozen-lockfile \
   && pnpm --filter @ifnet/contracts build \
   && pnpm --filter @ifnet/download-accounting build \
   && pnpm --filter @ifnet/observability build \

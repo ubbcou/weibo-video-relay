@@ -1,0 +1,80 @@
+#!/bin/sh
+
+set -eu
+umask 077
+
+repository_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+environment_file=${ENV_FILE:-"$repository_root/.env.production"}
+project_name=${COMPOSE_PROJECT_NAME:-wb-ifnet}
+backup_root=${BACKUP_ROOT:-/var/backups/wb-ifnet}
+
+if [ ! -f "$environment_file" ]; then
+  echo "Missing $environment_file" >&2
+  exit 1
+fi
+
+read_environment() {
+  key=$1
+  fallback=$2
+  value=$(sed -n "s/^${key}=//p" "$environment_file" | tail -n 1)
+  if [ -n "$value" ]; then
+    printf '%s\n' "$value"
+  else
+    printf '%s\n' "$fallback"
+  fi
+}
+
+downloads_volume=$(read_environment DOWNLOADS_VOLUME_NAME wb_ifnet_downloads)
+redis_volume=$(read_environment REDIS_VOLUME_NAME wb_ifnet_redis_data)
+letsencrypt_volume=$(read_environment LETSENCRYPT_VOLUME_NAME wb_ifnet_letsencrypt)
+timestamp=$(date -u +%Y%m%dT%H%M%SZ)
+backup_directory="$backup_root/$timestamp"
+
+mkdir -p "$backup_directory"
+backup_directory=$(CDPATH= cd -- "$backup_directory" && pwd)
+
+cd "$repository_root"
+
+compose() {
+  docker compose \
+    --project-name "$project_name" \
+    --env-file "$environment_file" \
+    -f compose.yaml \
+    -f compose.production.yaml \
+    "$@"
+}
+
+resume_services() {
+  compose up -d >/dev/null 2>&1 || true
+}
+trap resume_services EXIT HUP INT TERM
+
+compose stop edge certbot-renew worker api
+compose exec -T redis redis-cli SAVE >/dev/null
+compose stop redis
+
+archive_volume() {
+  volume=$1
+  output=$2
+  docker run --rm \
+    --volume "$volume:/source:ro" \
+    --volume "$backup_directory:/backup" \
+    alpine:3.22 \
+    tar -C /source -czf "/backup/$output" .
+}
+
+archive_volume "$downloads_volume" downloads.tar.gz
+archive_volume "$redis_volume" redis-data.tar.gz
+archive_volume "$letsencrypt_volume" letsencrypt.tar.gz
+
+git rev-parse HEAD >"$backup_directory/release.txt"
+sha256sum \
+  "$backup_directory/downloads.tar.gz" \
+  "$backup_directory/redis-data.tar.gz" \
+  "$backup_directory/letsencrypt.tar.gz" >"$backup_directory/SHA256SUMS"
+
+trap - EXIT HUP INT TERM
+resume_services
+
+echo "Backup created at $backup_directory"
+echo "Store .env.production separately in an encrypted secret manager"

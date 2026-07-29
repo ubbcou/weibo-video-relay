@@ -1,0 +1,69 @@
+services:
+  tls-bootstrap:
+    image: ${EDGE_IMAGE:-ifnet-video-relay-edge}:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: infra/nginx/Dockerfile
+    entrypoint: ['/bin/sh', '/opt/ifnet/bootstrap-tls.sh']
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?APP_DOMAIN is required}
+    volumes:
+      - tls-bootstrap:/etc/nginx/bootstrap
+    cpus: 0.10
+    mem_limit: 64m
+    pids_limit: 32
+    restart: 'no'
+    logging:
+      driver: local
+      options:
+        max-size: 5m
+        max-file: '2'
+
+  edge:
+    entrypoint: ['/bin/sh', '/opt/ifnet/start-production.sh']
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?APP_DOMAIN is required}
+    ports:
+      - '443:443'
+    volumes:
+      - letsencrypt:/etc/letsencrypt:ro
+      - certbot-webroot:/var/www/certbot:ro
+      - tls-bootstrap:/etc/nginx/bootstrap:ro
+    depends_on:
+      tls-bootstrap:
+        condition: service_completed_successfully
+
+  api:
+    environment:
+      PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:?PREVIEW_TOKEN_SECRET is required}
+
+  certbot-renew:
+    image: certbot/certbot:v5.2.2
+    entrypoint: ['/bin/sh', '/opt/ifnet/renew-loop.sh']
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?APP_DOMAIN is required}
+      CERTBOT_EMAIL: ${CERTBOT_EMAIL:?CERTBOT_EMAIL is required}
+    volumes:
+      - letsencrypt:/etc/letsencrypt
+      - certbot-webroot:/var/www/certbot
+      - ./infra/certbot:/opt/ifnet:ro
+    depends_on:
+      edge:
+        condition: service_started
+    cpus: 0.10
+    mem_limit: 128m
+    pids_limit: 64
+    restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: 5m
+        max-file: '2'
+
+volumes:
+  letsencrypt:
+    name: ${LETSENCRYPT_VOLUME_NAME:-wb_ifnet_letsencrypt}
+  certbot-webroot:
+    name: ${CERTBOT_WEBROOT_VOLUME_NAME:-wb_ifnet_certbot_webroot}
+  tls-bootstrap:
+    name: ${TLS_BOOTSTRAP_VOLUME_NAME:-wb_ifnet_tls_bootstrap}
