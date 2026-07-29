@@ -160,13 +160,16 @@ test('首次状态请求失败后也会指数退避而不是立即重试', async
 });
 
 test('页面跨过上海零点时会清除昨日任务和 Token', async ({ page }) => {
-  await page.clock.install({ time: new Date('2026-07-27T15:59:59.000Z') });
-  await page.addInitScript(() => {
+  const clockStart = new Date('2026-07-27T15:59:00.000Z');
+  const beforeShanghaiMidnight = new Date('2026-07-27T15:59:59.000Z');
+  await page.clock.install({ time: clockStart });
+  await page.goto('/');
+  await page.evaluate((createdAt) => {
     window.localStorage.setItem(
       'ifnet:weibo-download-tasks:v1',
       JSON.stringify([
         {
-          createdAt: Date.now(),
+          createdAt,
           taskId: 'midnight-task',
           taskToken: 'midnight-secret-token',
           title: '跨零点测试视频',
@@ -174,13 +177,14 @@ test('页面跨过上海零点时会清除昨日任务和 Token', async ({ page 
         },
       ]),
     );
-  });
+  }, clockStart.getTime());
   await page.route('**/api/tasks/midnight-task', async (route) => {
     await route.fulfill({ json: task('queued', { queuePosition: 1 }, 'midnight-task') });
   });
 
-  await page.goto('/');
+  await page.reload();
   await expect(page.getByRole('heading', { name: '跨零点测试视频' })).toBeVisible();
+  await page.clock.pauseAt(beforeShanghaiMidnight);
   await page.clock.fastForward(2_000);
   await expect(page.getByRole('heading', { name: '跨零点测试视频' })).toHaveCount(0);
   await expect
