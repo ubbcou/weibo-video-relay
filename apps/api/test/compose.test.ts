@@ -86,6 +86,7 @@ describe('Docker Compose degradation boundary', () => {
     expect(compose).toContain('${APP_BIND_ADDRESS:-127.0.0.1}');
     expect(compose).toContain('${APP_PORT:-18080}:80');
     expect(compose).toContain('/opt/ifnet/start-host-proxy.sh');
+    expect(compose).toContain('--header="Host: $${APP_DOMAIN}"');
     expect(compose).toContain(
       'PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:?PREVIEW_TOKEN_SECRET is required}',
     );

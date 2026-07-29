@@ -3,6 +3,12 @@ services:
     entrypoint: ['/bin/sh', '/opt/ifnet/start-host-proxy.sh']
     environment:
       APP_DOMAIN: ${APP_DOMAIN:?APP_DOMAIN is required}
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'wget -q -O /dev/null --header="Host: $${APP_DOMAIN}" http://127.0.0.1/healthz',
+        ]
     ports:
       - '${APP_BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-18080}:80'
 
