@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,6 +41,9 @@ describe('Nginx protected file delivery', () => {
       },
     });
     harnesses.push(harness);
+    // Linux mkdtemp creates 0700 directories, but production download volumes are
+    // traversable by the unprivileged Nginx worker.
+    await chmod(harness.downloadsDirectory, 0o755);
     const address = await harness.app.listen({ host: '0.0.0.0', port: 0 });
     const apiPort = new URL(address).port;
     const nginx = await startNginx(apiPort, harness.downloadsDirectory);
