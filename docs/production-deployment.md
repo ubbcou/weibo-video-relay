@@ -33,20 +33,32 @@ dig +short A wb.ifnet.top
 dig +short AAAA wb.ifnet.top
 ```
 
-首次签发证书前，80/443 必须能从公网访问。防火墙只允许 80、443 和维护者固定来源的
-SSH。以下以 UFW 为例；保留当前 SSH 会话，并把占位值替换后再启用，避免把自己锁在服务器外：
+当前生产机的入站端口只保留 22、80、443 和 FRP 使用的 50001。SSH 22 允许公网连接，但仅允许
+`wbdeploy` 使用公钥登录；root、密码和键盘交互登录均关闭。以下以 UFW 为例；保留当前控制台
+会话再启用，避免把自己锁在服务器外：
 
 ```bash
 sudo ufw default deny incoming
 sudo ufw default allow outgoing
+sudo ufw allow 22/tcp
 sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
-sudo ufw allow from <ADMIN_CIDR> to any port <SSH_PORT> proto tcp
+sudo ufw allow 50001/tcp comment 'FRP'
 sudo ufw status numbered
 sudo ufw enable
 ```
 
-云厂商安全组必须采用相同规则。不要开放 3000、6379 或任何 Docker 动态端口。
+云厂商安全组必须采用相同规则。若以后有稳定的维护来源地址，应进一步把 22 限制到该 CIDR。
+不要开放 3000、6379、18080 或任何 Docker 动态端口。SSH 生效配置应至少满足：
+
+```text
+permitrootlogin no
+pubkeyauthentication yes
+passwordauthentication no
+kbdinteractiveauthentication no
+maxauthtries 3
+allowusers wbdeploy
+```
 
 ## 2. 密钥与环境变量
 
@@ -95,10 +107,10 @@ cp .env.production.example .env.production
 # 按上一节填写 .env.production
 ```
 
-把 GitHub Actions 专用 ED25519 公钥加入该用户的 `~/.ssh/authorized_keys`。私钥只保存到
-GitHub `production` Environment，不要复制到服务器或仓库。部署用户还需要能够读取仓库和执行
-Docker，但不应拥有修改防火墙、SSH 配置或其他系统服务的 sudo 权限。宿主机 Nginx 配置位于
-`infra/host-nginx/`，只在首次部署或入口拓扑变化时由管理员安装。
+把腾讯云创建的 GitHub Actions 专用公钥加入该用户的 `~/.ssh/authorized_keys`，建议在公钥前加
+`restrict`。私钥只保存到 GitHub `production` Environment，不要复制到服务器或仓库。部署用户
+还需要能够读取仓库和执行 Docker，但不应拥有修改防火墙、SSH 配置或其他系统服务的 sudo
+权限。宿主机 Nginx 配置位于 `infra/host-nginx/`，只在首次部署或入口拓扑变化时由管理员安装。
 
 如果仓库是私有的，生产机还要配置一把独立的只读 GitHub Deploy Key，供 `git fetch` 使用。
 它与“GitHub Actions 连接生产机”的 SSH Key 方向相反，不能复用：前者私钥在生产机，后者私钥
@@ -123,7 +135,7 @@ GitHub 仓库中创建名为 `production` 的 Environment，配置以下 Secrets
 | `PRODUCTION_SSH_HOST`        | `101.35.246.254`                              |
 | `PRODUCTION_SSH_PORT`        | SSH 端口，默认 `22`                           |
 | `PRODUCTION_SSH_USER`        | 一次性初始化时创建的部署用户                  |
-| `PRODUCTION_SSH_PRIVATE_KEY` | GitHub Actions 专用 ED25519 私钥全文          |
+| `PRODUCTION_SSH_PRIVATE_KEY` | GitHub Actions 专用私钥全文                   |
 | `PRODUCTION_SSH_KNOWN_HOSTS` | 经过可信渠道核验的完整 `known_hosts` 公钥记录 |
 
 另建 Environment Variable：
@@ -170,10 +182,53 @@ DNS 可以在源站验证完成后再切换。发布脚本会：
 4. 只在 `127.0.0.1:18080` 启动容器入口；
 5. 先验证 loopback 容器入口，再通过宿主机 Nginx 验证 HTTPS 存活接口。
 
-宿主机 Certbot timer 负责自动续期，并通过 deploy hook 平滑重载 Nginx。可手工验证续期：
+宿主机证书使用 Cloudflare DNS-01 验证续期，避免 HTTP-01 请求被域名服务商拦截页截获。先安装
+Certbot Cloudflare 插件，并创建只允许 root 读取的凭据文件：
 
 ```bash
-sudo certbot renew --dry-run
+sudo apt update
+sudo apt install -y python3-certbot-dns-cloudflare
+sudo install -m 600 -o root -g root /dev/null /etc/letsencrypt/cloudflare.ini
+sudoedit /etc/letsencrypt/cloudflare.ini
+```
+
+文件只包含下面一行，其中 API Token 在 Cloudflare 中限制到 `ifnet.top`，权限为 Zone Read 和
+DNS Edit。Token 不得提交到仓库、Issue 或日志：
+
+```ini
+dns_cloudflare_api_token = <CLOUDFLARE_API_TOKEN>
+```
+
+对现有证书执行 `certbot reconfigure`，将续期方式持久化到 renewal 配置：
+
+```bash
+sudo certbot reconfigure \
+  --cert-name wb.ifnet.top \
+  --dns-cloudflare \
+  --dns-cloudflare-credentials /etc/letsencrypt/cloudflare.ini \
+  --dns-cloudflare-propagation-seconds 60
+```
+
+宿主机 Certbot timer 负责自动续期。安装 deploy hook，使成功续期后先校验配置再平滑重载
+Nginx：
+
+```bash
+sudo install -m 750 -o root -g root \
+  infra/host-nginx/reload-nginx.sh \
+  /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+```
+
+最后验证凭据权限、renewal 配置和完整续期链路：
+
+```bash
+sudo stat -c '%a %U %G %n' /etc/letsencrypt/cloudflare.ini
+sudo grep -E \
+  '^(authenticator|dns_cloudflare_credentials|dns_cloudflare_propagation_seconds)' \
+  /etc/letsencrypt/renewal/wb.ifnet.top.conf
+sudo certbot renew \
+  --dry-run \
+  --cert-name wb.ifnet.top \
+  --run-deploy-hooks
 ```
 
 ## 5. 健康、日志与运行状态
@@ -235,6 +290,7 @@ DEPLOY_STRATEGY=build ./scripts/deploy-production.sh
 - Redis AOF/RDB：队列、任务、额度、授权、预留和文件引用；
 - downloads：仍在 30 分钟有效期内的 MP4；
 - 宿主机 `/etc/letsencrypt`：由主机级备份统一保护，应用备份不会复制其他域名的证书；
+- `/etc/letsencrypt/cloudflare.ini`：包含 DNS API Token，必须单独进入加密的主机密钥备份；
 - `.env.production`：必须单独存入加密密码库。
 
 一致性备份会短暂停止对外服务和写入，执行 Redis `SAVE`，然后归档 downloads 和 Redis 两个卷：
