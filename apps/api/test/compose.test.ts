@@ -95,6 +95,7 @@ describe('Docker Compose degradation boundary', () => {
     expect(innerNginx).toContain('internal;');
     expect(hostNginx).toContain('proxy_pass http://127.0.0.1:18080;');
     expect(hostNginx).toContain('proxy_set_header X-Forwarded-For $remote_addr;');
+    expect(hostNginx).toContain('add_header Accept-Ranges bytes always;');
     expect(hostNginx).toContain('/etc/letsencrypt/live/wb.ifnet.top/fullchain.pem');
     expect(defaultHost).toContain('ssl_reject_handshake on;');
   });
