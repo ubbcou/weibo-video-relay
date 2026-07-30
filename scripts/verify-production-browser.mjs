@@ -25,7 +25,7 @@ try {
 
   await page.goto(appUrl, { waitUntil: 'domcontentloaded' });
   await page.getByLabel('微博视频链接').fill(weiboUrl);
-  await page.getByRole('button', { exact: true, name: '安全解析' }).click();
+  await page.getByRole('button', { exact: true, name: '查看视频信息' }).click();
 
   const createButton = page.getByRole('button', { exact: true, name: '生成下载文件' });
   await createButton.waitFor();

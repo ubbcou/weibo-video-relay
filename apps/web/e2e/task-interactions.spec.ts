@@ -347,7 +347,7 @@ async function routePreviewAndCreation(page: Page, taskId: string): Promise<void
 async function createTaskFromPage(page: Page): Promise<void> {
   await page.goto('/');
   await page.getByLabel('微博视频链接').fill('https://weibo.com/tv/show/1034:test');
-  await page.getByRole('button', { name: '安全解析' }).click();
+  await page.getByRole('button', { name: '查看视频信息' }).click();
   await expect(page.getByText(preview.title)).toBeVisible();
   await page.getByRole('button', { name: '生成下载文件' }).click();
 }

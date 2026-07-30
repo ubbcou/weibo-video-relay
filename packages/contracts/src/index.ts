@@ -33,6 +33,15 @@ export type PreviewErrorCode =
   | 'PREVIEW_CAPACITY'
   | 'PREVIEW_TIMEOUT';
 
+export const SUPPORTED_WEIBO_HOSTS = [
+  'm.weibo.cn',
+  'video.weibo.com',
+  'weibo.cn',
+  'weibo.com',
+  'www.weibo.com',
+  't.cn',
+] as const;
+
 export interface PreviewQuota {
   dailyRemaining: number;
   minuteRemaining: number;

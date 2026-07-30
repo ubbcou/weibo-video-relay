@@ -29,19 +29,130 @@ test('页面用用户可理解的文案展示解析与下载可用情况', async
   await routeQuotaAndPreview(page);
   await page.goto('/');
 
-  await expect(page.getByText('生成下载文件')).toBeVisible();
-  await expect(page.getByText('今天还可生成 5 次')).toBeVisible();
+  await expect(page.getByText('今日可生成 5 次')).toBeVisible();
+  await expect(page.getByText('生成服务可用')).toBeVisible();
+  await expect(page.getByText('07/28 00:00 重置')).toBeVisible();
+  const flow = page.getByRole('region', { name: '使用流程' });
+  await expect(flow.getByText('01 粘贴链接')).toBeVisible();
+  await expect(flow.getByText('02 预览信息')).toBeVisible();
+  await expect(flow.getByText('03 确认生成')).toBeVisible();
+  await expect(flow.getByText('04 下载文件')).toBeVisible();
+
+  await page.getByText('容量详情', { exact: true }).click();
   await expect(page.getByText('当前还可排队 47 个任务')).toBeVisible();
   await expect(page.getByText('今天全站还可生成 9 GB')).toBeVisible();
   await expect(page.getByText('下载存储还可用 8 GB')).toBeVisible();
-  await expect(page.getByText('下次恢复 07/28 00:00')).toHaveCount(1);
 
   await page.getByLabel('微博视频链接').fill('https://weibo.com/tv/show/1034:test');
-  await page.getByRole('button', { name: '安全解析' }).click();
+  await page.getByRole('button', { name: '查看视频信息' }).click();
 
+  await expect(page.getByText('预览已就绪')).toBeVisible();
+  await expect(page.getByRole('button', { name: '生成下载文件' })).toBeVisible();
   await expect(page.getByText('解析次数')).toBeVisible();
   await expect(page.getByText('今天还可用 19 次')).toBeVisible();
   await expect(page.getByText('本分钟还可用 9 次')).toBeVisible();
+});
+
+test('空输入提交时就地提示并将焦点留在链接输入框', async ({ page }) => {
+  await routeQuotaAndPreview(page);
+  await page.goto('/');
+
+  await page.getByRole('button', { name: '查看视频信息' }).click();
+
+  const input = page.getByLabel('微博视频链接');
+  await expect(page.getByRole('alert')).toContainText('请先粘贴微博视频链接。');
+  await expect(input).toHaveAttribute('aria-invalid', 'true');
+  await expect(input).toBeFocused();
+
+  await input.fill('https://t.cn/A6example');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('无效链接错误只显示一次并与链接输入框关联', async ({ page }) => {
+  await page.route('**/api/tasks/quota', async (route) => {
+    await route.fulfill({ json: availableQuota });
+  });
+  await page.route('**/api/previews', async (route) => {
+    await route.fulfill({
+      json: {
+        error: {
+          code: 'INVALID_URL',
+          message: '请输入有效的微博视频链接。',
+        },
+      },
+      status: 400,
+    });
+  });
+  await page.goto('/');
+
+  const input = page.getByLabel('微博视频链接');
+  await input.fill('https://weibo.com/tv/show/1034:test');
+  await page.getByRole('button', { name: '查看视频信息' }).click();
+
+  const alert = page.getByRole('alert');
+  await expect(alert).toHaveCount(1);
+  await expect(alert).toContainText('链接格式不正确');
+  await expect(alert).toContainText('这不是可识别的微博视频链接，请粘贴 weibo.com 或 t.cn 地址。');
+  await expect(input).toHaveAttribute('aria-invalid', 'true');
+  await expect(input).toHaveAttribute('aria-describedby', /weibo-url-error/);
+  await expect(input).toBeFocused();
+
+  await input.fill('https://t.cn/A6example');
+  await expect(alert).toHaveCount(0);
+  await expect(input).not.toHaveAttribute('aria-invalid', 'true');
+});
+
+test('明显无效的链接在本地拦截，不发起解析请求', async ({ page }) => {
+  let previewRequests = 0;
+  await page.route('**/api/tasks/quota', async (route) => {
+    await route.fulfill({ json: availableQuota });
+  });
+  await page.route('**/api/previews', async (route) => {
+    previewRequests += 1;
+    await route.fulfill({ json: preview });
+  });
+  await page.goto('/');
+
+  const input = page.getByLabel('微博视频链接');
+  const quotaStatus = page.locator('.download-quota-status');
+  const quotaPositionBeforeError = await quotaStatus.boundingBox();
+  await input.fill('出去玩');
+  await page.getByRole('button', { name: '查看视频信息' }).click();
+
+  await expect(page.getByRole('alert')).toContainText(
+    '这不是可识别的微博视频链接，请粘贴 weibo.com 或 t.cn 地址。',
+  );
+  await expect(input).toHaveAttribute('aria-invalid', 'true');
+  await expect(input).toBeFocused();
+  expect(previewRequests).toBe(0);
+  expect((await quotaStatus.boundingBox())?.y).toBe(quotaPositionBeforeError?.y);
+});
+
+test('服务容量错误不会把链接输入框标记为无效', async ({ page }) => {
+  await page.route('**/api/tasks/quota', async (route) => {
+    await route.fulfill({ json: availableQuota });
+  });
+  await page.route('**/api/previews', async (route) => {
+    await route.fulfill({
+      json: {
+        error: {
+          code: 'PREVIEW_CAPACITY',
+          message: '解析服务正在忙，请稍后重试。',
+        },
+      },
+      status: 503,
+    });
+  });
+  await page.goto('/');
+
+  const input = page.getByLabel('微博视频链接');
+  await input.fill('https://weibo.com/tv/show/1034:test');
+  await page.getByRole('button', { name: '查看视频信息' }).click();
+
+  await expect(page.getByRole('alert')).toContainText('解析服务正在忙');
+  await expect(input).not.toHaveAttribute('aria-invalid', 'true');
+  await expect(input).toHaveAttribute('aria-describedby', 'weibo-url-guidance');
+  await expect(input).not.toBeFocused();
 });
 
 test('同源封面代理返回图片后浏览器会完成解码展示', async ({ page }) => {
@@ -75,7 +186,7 @@ test('同源封面代理返回图片后浏览器会完成解码展示', async ({
 
   await page.goto('/');
   await page.getByLabel('微博视频链接').fill('https://weibo.com/tv/show/1034:test');
-  await page.getByRole('button', { name: '安全解析' }).click();
+  await page.getByRole('button', { name: '查看视频信息' }).click();
 
   const cover = page.getByRole('img', { name: '视频封面' });
   await expect(cover).toBeVisible();
@@ -94,7 +205,7 @@ test('下载额度暂不可用时仍展示解析额度的具体重置时间', as
 
   await page.goto('/');
   await page.getByLabel('微博视频链接').fill('https://weibo.com/tv/show/1034:test');
-  await page.getByRole('button', { name: '安全解析' }).click();
+  await page.getByRole('button', { name: '查看视频信息' }).click();
 
   await expect(page.getByText('下次恢复 07/28 00:00')).toBeVisible();
 });
@@ -109,7 +220,7 @@ test('全局生成余量不足时仍允许提交可能命中缓存的任务', as
 
   await page.goto('/');
   await page.getByLabel('微博视频链接').fill('https://weibo.com/tv/show/1034:test');
-  await page.getByRole('button', { name: '安全解析' }).click();
+  await page.getByRole('button', { name: '查看视频信息' }).click();
 
   await expect(page.getByRole('button', { name: '生成下载文件' })).toBeEnabled();
 });
@@ -126,7 +237,7 @@ test('磁盘压力降级时明确提示并暂停创建入口', async ({ page }) 
 
   await page.goto('/');
   await page.getByLabel('微博视频链接').fill('https://weibo.com/tv/show/1034:test');
-  await page.getByRole('button', { name: '安全解析' }).click();
+  await page.getByRole('button', { name: '查看视频信息' }).click();
 
   await expect(page.getByText('服务器磁盘压力较高，新任务暂不可用，请稍后重试。')).toBeVisible();
   await expect(page.getByRole('button', { name: '磁盘压力较高，请稍后重试' })).toBeDisabled();
@@ -177,6 +288,7 @@ test('任务进入终态后会刷新下载额度', async ({ page }) => {
   await page.goto('/');
 
   await expect(page.getByText('MP4 已生成')).toBeVisible();
+  await page.getByText('容量详情', { exact: true }).click();
   await expect(page.getByText('当前还可排队 47 个任务')).toBeVisible();
   expect(quotaRequests).toBeGreaterThanOrEqual(2);
 });
@@ -228,12 +340,13 @@ for (const scenario of [
 
     await page.goto('/');
     await page.getByLabel('微博视频链接').fill('https://weibo.com/tv/show/1034:test');
-    await page.getByRole('button', { name: '安全解析' }).click();
+    await page.getByRole('button', { name: '查看视频信息' }).click();
     await page.getByRole('button', { name: '生成下载文件' }).click();
 
     await expect(page.getByText(scenario.message, { exact: false })).toBeVisible();
+    await page.getByText('容量详情', { exact: true }).click();
     if (scenario.code === 'TASK_DAILY_LIMIT') {
-      await expect(page.getByText('今天还可生成 0 次')).toBeVisible();
+      await expect(page.getByText('今日可生成 0 次')).toBeVisible();
     } else if (scenario.code === 'DOWNLOAD_QUEUE_FULL') {
       await expect(page.getByText('当前还可排队 0 个任务')).toBeVisible();
     } else if (scenario.code === 'DOWNLOAD_GLOBAL_BYTES_LIMIT') {
