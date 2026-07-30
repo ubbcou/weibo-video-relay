@@ -96,6 +96,21 @@ compose() {
   esac
 }
 
+pull_images() {
+  attempt=1
+  while ! compose pull "$@"; do
+    if [ "$attempt" -ge 4 ]; then
+      echo "Failed to pull production images after $attempt attempts" >&2
+      return 1
+    fi
+
+    delay=$((attempt * 10))
+    echo "Image pull attempt $attempt failed; retrying in ${delay}s" >&2
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
+}
+
 wait_for_http() {
   attempts=0
   until curl --fail --silent --show-error \
@@ -136,9 +151,9 @@ case "$deployment_strategy" in
     ;;
   pull)
     if [ "$deployment_mode" = standalone ]; then
-      compose pull edge api worker redis certbot-renew
+      pull_images edge api worker redis certbot-renew
     else
-      compose pull edge api worker redis
+      pull_images edge api worker redis
     fi
     ;;
   *)

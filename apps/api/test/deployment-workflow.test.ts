@@ -37,6 +37,17 @@ describe('production deployment workflow', () => {
     expect(workflow).toContain('./scripts/deploy-production.sh');
   });
 
+  it('retries transient image pull failures before replacing production services', async () => {
+    const script = await readDeploymentScript();
+
+    expect(script).toContain('while ! compose pull "$@"');
+    expect(script).toContain('if [ "$attempt" -ge 4 ]');
+    expect(script).toContain('delay=$((attempt * 10))');
+    expect(script.indexOf('pull_images edge api worker redis')).toBeLessThan(
+      script.indexOf('compose up -d --remove-orphans'),
+    );
+  });
+
   it('validates and forwards privileged quota Environment Variables to production', async () => {
     const workflow = await readWorkflow();
 
@@ -67,4 +78,8 @@ describe('production deployment workflow', () => {
 
 async function readWorkflow(): Promise<string> {
   return readFile(new URL('../../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+}
+
+async function readDeploymentScript(): Promise<string> {
+  return readFile(new URL('../../../scripts/deploy-production.sh', import.meta.url), 'utf8');
 }
