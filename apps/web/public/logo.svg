@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="logo-title">
+  <title id="logo-title">IFNET Video Relay</title>
+  <rect width="64" height="64" fill="#10232b"/>
+  <path fill="#f8faf6" d="M13 14h8v36h-8zM28 14h23v8H36v7h12v8H36v13h-8z"/>
+  <path fill="#d9512c" d="m43 26 11 6-11 6z"/>
+</svg>

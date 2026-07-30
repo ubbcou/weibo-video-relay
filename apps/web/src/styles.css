@@ -57,17 +57,9 @@ footer {
 }
 
 .brand-mark {
-  display: grid;
+  display: block;
   width: 34px;
   height: 34px;
-  place-items: center;
-  color: #f8faf6;
-  background: #10232b;
-  font:
-    700 12px/1 'SFMono-Regular',
-    Consolas,
-    monospace;
-  letter-spacing: 0.08em;
 }
 
 .build-label,
@@ -562,6 +554,57 @@ h1 span {
   font-weight: 600;
 }
 
+.service-facts {
+  padding: 72px 0 24px;
+}
+
+.service-facts .section-heading {
+  align-items: start;
+}
+
+.service-facts .section-heading > p {
+  max-width: 42ch;
+  margin: 8px 0 0;
+  color: #39505a;
+  font-size: 13px;
+  line-height: 1.8;
+}
+
+.fact-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0;
+  border-top: 1px solid #aebfba;
+  border-bottom: 1px solid #aebfba;
+}
+
+.fact-grid div {
+  padding: 24px 24px 26px 0;
+}
+
+.fact-grid div + div {
+  padding-left: 24px;
+  border-left: 1px solid #aebfba;
+}
+
+.fact-grid dt {
+  margin-bottom: 12px;
+  color: #d9512c;
+  font:
+    600 11px/1 'SFMono-Regular',
+    Consolas,
+    monospace;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.fact-grid dd {
+  margin: 0;
+  color: #39505a;
+  font-size: 13px;
+  line-height: 1.8;
+}
+
 footer {
   margin-top: 48px;
   color: #687b82;
@@ -636,6 +679,20 @@ footer p {
 
   .task-history-grid {
     grid-template-columns: 1fr;
+  }
+
+  .fact-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .fact-grid div {
+    padding: 20px 0;
+  }
+
+  .fact-grid div + div {
+    padding-left: 0;
+    border-top: 1px solid #aebfba;
+    border-left: 0;
   }
 
   .empty-ticket,

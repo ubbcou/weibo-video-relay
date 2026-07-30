@@ -195,9 +195,7 @@ export function App() {
       <main className="page-shell">
         <header className="masthead">
           <a className="brand" href="/" aria-label="IFNET Video Relay 首页">
-            <span className="brand-mark" aria-hidden="true">
-              IF
-            </span>
+            <img className="brand-mark" src="/logo.svg" alt="" width="34" height="34" />
             <span>Video Relay</span>
           </a>
           <span className="build-label">安全预览 · PUBLIC BETA</span>
@@ -205,7 +203,7 @@ export function App() {
 
         <section className="preview-workspace" aria-labelledby="page-title">
           <div className="intro-panel">
-            <p className="eyebrow">WEIBO VIDEO / SAFE INSPECTION</p>
+            <p className="eyebrow">IFNET / 公开微博视频下载</p>
             <h1 id="page-title">
               先看清，
               <span>再保存。</span>
@@ -299,6 +297,30 @@ export function App() {
           <span>02 逐跳检查</span>
           <span>03 选择画质</span>
           <strong>预览不消耗下载额度</strong>
+        </section>
+
+        <section className="service-facts" aria-labelledby="service-facts-title">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">PRODUCT FACTS / 服务说明</p>
+              <h2 id="service-facts-title">公开微博视频下载，边界清楚。</h2>
+            </div>
+            <p>IFNET Video Relay 是无需安装的 Web 工具，用于安全解析并临时保存公开微博视频。</p>
+          </div>
+          <dl className="fact-grid">
+            <div>
+              <dt>支持范围</dt>
+              <dd>支持无需登录即可访问的微博长链接与 t.cn 短链接，不处理私密或受限内容。</dd>
+            </div>
+            <div>
+              <dt>安全与隐私</dt>
+              <dd>逐跳校验链接；不要求微博账号、Cookie 或其他登录凭据。</dd>
+            </div>
+            <div>
+              <dt>文件与额度</dt>
+              <dd>单个文件最大 500 MB，生成后保留 30 分钟；下载受当日额度与服务容量限制。</dd>
+            </div>
+          </dl>
         </section>
 
         <footer>

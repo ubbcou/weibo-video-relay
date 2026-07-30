@@ -50,4 +50,31 @@ describe('production external services', () => {
 
     expect(response).toMatchObject({ body: 'ok', statusCode: 200 });
   });
+
+  it('preserves binary response bytes and content type for proxied thumbnails', async () => {
+    const image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const server = createServer((_request, response) => {
+      response.setHeader('content-type', 'image/jpeg');
+      response.end(image);
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const externalServices = createProductionExternalServices();
+
+    const response = await externalServices.requestPinnedHttp({
+      approvedAddresses: [{ address: '127.0.0.1', family: 4 }],
+      method: 'GET',
+      responseType: 'bytes',
+      signal: AbortSignal.timeout(1_000),
+      url: new URL(`http://pinned.example:${port}/cover.jpg`),
+    });
+
+    expect(response).toMatchObject({
+      bodyBytes: image,
+      contentType: 'image/jpeg',
+      statusCode: 200,
+    });
+    expect(response.body).toBeUndefined();
+  });
 });

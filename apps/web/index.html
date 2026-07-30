@@ -3,11 +3,78 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#10232b" />
     <meta
       name="description"
-      content="公开微博视频下载服务的工程基线，后续将支持安全解析与临时文件下载。"
+      content="IFNET 提供公开微博视频安全解析与临时下载：无需登录或 Cookie，逐跳校验链接，自动选择 500 MB 内最高画质，文件保留 30 分钟。"
     />
-    <title>IFNET Video Relay</title>
+    <meta
+      name="robots"
+      content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1"
+    />
+    <link rel="canonical" href="https://wb.ifnet.top/" />
+    <link rel="icon" href="/logo.svg" type="image/svg+xml" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:site_name" content="IFNET Video Relay" />
+    <meta property="og:url" content="https://wb.ifnet.top/" />
+    <meta property="og:title" content="公开微博视频下载｜IFNET Video Relay" />
+    <meta
+      property="og:description"
+      content="无需登录或 Cookie，先逐跳安全解析，再临时保存公开微博视频。"
+    />
+    <meta property="og:image" content="https://wb.ifnet.top/og-cover.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="IFNET 公开微博视频下载工具" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="公开微博视频下载｜IFNET Video Relay" />
+    <meta
+      name="twitter:description"
+      content="无需登录或 Cookie，先逐跳安全解析，再临时保存公开微博视频。"
+    />
+    <meta name="twitter:image" content="https://wb.ifnet.top/og-cover.png" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://wb.ifnet.top/#website",
+            "url": "https://wb.ifnet.top/",
+            "name": "IFNET Video Relay",
+            "alternateName": "IFNET 微博视频下载",
+            "inLanguage": "zh-CN"
+          },
+          {
+            "@type": "WebApplication",
+            "@id": "https://wb.ifnet.top/#app",
+            "url": "https://wb.ifnet.top/",
+            "name": "IFNET Video Relay",
+            "alternateName": "IFNET 微博视频下载",
+            "description": "无需登录或 Cookie，安全解析并临时下载公开微博视频。",
+            "applicationCategory": "MultimediaApplication",
+            "applicationSubCategory": "公开微博视频下载工具",
+            "operatingSystem": "Any",
+            "browserRequirements": "需要支持现代 JavaScript 的浏览器",
+            "isAccessibleForFree": true,
+            "inLanguage": "zh-CN",
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "CNY"
+            },
+            "featureList": [
+              "公开微博长链接和 t.cn 短链接解析",
+              "逐跳链接安全校验",
+              "自动选择 500 MB 内最高可用画质",
+              "文件保留 30 分钟后自动清理"
+            ]
+          }
+        ]
+      }
+    </script>
+    <title>公开微博视频下载｜安全解析与临时保存 - IFNET</title>
   </head>
   <body>
     <div id="root"></div>

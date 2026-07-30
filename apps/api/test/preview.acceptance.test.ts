@@ -178,6 +178,36 @@ function createInspectorApp(
   };
 }
 
+function thumbnailCookie(response: {
+  headers: Record<string, number | string | string[] | undefined>;
+}): string {
+  const setCookie = response.headers['set-cookie'];
+  const value = Array.isArray(setCookie) ? setCookie[0] : setCookie;
+  if (typeof value !== 'string') {
+    throw new Error('Preview response did not set a thumbnail cookie');
+  }
+  return value.split(';', 1)[0] ?? '';
+}
+
+function requestThumbnail(
+  app: ReturnType<typeof buildApp>,
+  preview: {
+    headers: Record<string, number | string | string[] | undefined>;
+    json: () => unknown;
+  },
+  clientIp?: string,
+) {
+  const body = preview.json() as { thumbnailUrl?: unknown };
+  return app.inject({
+    headers: {
+      cookie: thumbnailCookie(preview),
+      ...(clientIp ? { 'x-forwarded-for': clientIp } : {}),
+    },
+    method: 'GET',
+    url: String(body.thumbnailUrl),
+  });
+}
+
 describe('video preview HTTP API', () => {
   it('counts invalid requests and rejects the eleventh request in one minute', async () => {
     const { app } = createApp();
@@ -369,6 +399,43 @@ describe('video preview HTTP API', () => {
     expect(inspectVideo).not.toHaveBeenCalled();
   });
 
+  it('returns a stable upstream error for an unsupported thumbnail URL in cache', async () => {
+    const previewProtection = createMemoryPreviewProtectionStore();
+    await previewProtection.setCachedPreview(
+      'https://weibo.com/tv/show/1034:cached-invalid',
+      {
+        canCreateTask: true,
+        durationSeconds: 30,
+        estimatedBytes: 10 * 1024 * 1024,
+        formatId: 'cached-720p',
+        mediaUrl: 'https://f.video.weibocdn.com/cached.mp4',
+        resolution: '1280×720',
+        sizeKnown: true,
+        sourceUrl: 'https://weibo.com/tv/show/1034:cached-invalid',
+        thumbnailUrl: 'https://example.com/cached.jpg',
+        title: '旧缓存视频',
+        videoId: 'cached-invalid',
+      },
+      Date.UTC(2026, 6, 24, 8, 5),
+    );
+    const { app } = createApp({}, previewProtection);
+
+    const response = await app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:cached-invalid' },
+      url: '/api/previews',
+    });
+
+    expect(response.statusCode).toBe(502);
+    expect(response.json()).toMatchObject({
+      error: {
+        code: 'UPSTREAM_FAILURE',
+        message: '微博视频解析暂时失败，请稍后重试。',
+      },
+      quota: { dailyRemaining: 19, minuteRemaining: 9 },
+    });
+  });
+
   it('allows at most two real resolutions at once', async () => {
     const pending: Array<() => void> = [];
     const inspectVideo = vi.fn(
@@ -530,13 +597,349 @@ describe('video preview HTTP API', () => {
       resolution: '1920×1080',
       selectedFormat: 'mp4-1080p',
       sizeKnown: true,
-      thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
+      thumbnailUrl: expect.stringMatching(/^\/api\/thumbnails\/[a-f0-9]{24}$/),
       title: '测试视频',
       videoId: '5054085358092320',
     });
     expect(response.json().previewToken).toEqual(expect.any(String));
     expect(response.json().previewTokenExpiresAt).toBe('2026-07-24T08:05:00.000Z');
     expect(response.body).not.toContain('f.video.weibocdn.com');
+    expect(response.body).not.toContain('thumbnailToken');
+    expect(response.body).not.toContain('sinaimg.cn');
+  });
+
+  it('proxies the thumbnail through the same origin with a Weibo referer', async () => {
+    const image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const metadataUpstream = createWeiboUpstream();
+    const upstream = vi.fn(async (request: PinnedHttpRequest) => {
+      if (request.url.hostname === 'wx1.sinaimg.cn') {
+        if (request.headers?.referer !== 'https://weibo.com/') return { statusCode: 403 };
+        return {
+          bodyBytes: image,
+          contentType: 'image/jpeg',
+          statusCode: 200,
+        };
+      }
+      return metadataUpstream(request);
+    });
+    const { app } = createInspectorApp({ upstream });
+
+    const preview = await app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+      url: '/api/previews',
+    });
+    const thumbnailUrl = preview.json().thumbnailUrl as string;
+
+    expect(thumbnailUrl).toMatch(/^\/api\/thumbnails\/[a-f0-9]{24}$/);
+    expect(preview.headers['set-cookie']).toContain('HttpOnly');
+    expect(preview.headers['set-cookie']).toContain('Secure');
+    expect(preview.headers['set-cookie']).toContain('SameSite=Strict');
+    const thumbnail = await requestThumbnail(app, preview);
+    expect(thumbnail.statusCode).toBe(200);
+    expect(thumbnail.headers['content-type']).toBe('image/jpeg');
+    expect(thumbnail.rawPayload).toEqual(image);
+  });
+
+  it('rejects and briefly caches an empty or failed thumbnail response', async () => {
+    let now = Date.UTC(2026, 6, 24, 8);
+    let upstreamRecovered = false;
+    const image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const { app } = createApp({
+      inspectVideo: vi.fn(async () => ({
+        ...createSuccessfulVideoInspection(),
+        thumbnailUrl: 'https://wx1.sinaimg.cn/cover.jpg',
+      })),
+      now: vi.fn(() => now),
+      requestPinnedHttp: vi.fn(async (request) => {
+        if (request.url.hostname === 'weibo.com') return { statusCode: 200 };
+        return upstreamRecovered
+          ? { bodyBytes: image, contentType: 'image/jpeg', statusCode: 200 }
+          : { bodyBytes: Buffer.alloc(0), contentType: 'image/jpeg', statusCode: 200 };
+      }),
+    });
+    const preview = await app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+      url: '/api/previews',
+    });
+
+    const emptyResponse = await requestThumbnail(app, preview);
+    upstreamRecovered = true;
+    const cachedFailure = await requestThumbnail(app, preview);
+    now += 10_001;
+    const recovered = await requestThumbnail(app, preview);
+
+    expect(emptyResponse.statusCode).toBe(502);
+    expect(cachedFailure.statusCode).toBe(502);
+    expect(recovered.statusCode).toBe(200);
+    expect(recovered.rawPayload).toEqual(image);
+  });
+
+  it('rejects a thumbnail redirect to a host outside the allowlist', async () => {
+    const image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const metadataUpstream = createWeiboUpstream();
+    const upstream = vi.fn(async (request: PinnedHttpRequest) => {
+      if (request.url.hostname === 'wx1.sinaimg.cn') {
+        return { location: 'https://example.com/cover.jpg', statusCode: 302 };
+      }
+      if (request.url.hostname === 'example.com') {
+        return { bodyBytes: image, contentType: 'image/jpeg', statusCode: 200 };
+      }
+      return metadataUpstream(request);
+    });
+    const { app } = createInspectorApp({ upstream });
+    const preview = await app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+      url: '/api/previews',
+    });
+
+    const thumbnail = await requestThumbnail(app, preview);
+
+    expect(thumbnail.statusCode).toBe(502);
+  });
+
+  it('rejects a thumbnail host that resolves to a private address', async () => {
+    const metadataUpstream = createWeiboUpstream();
+    const upstream = vi.fn(async (request: PinnedHttpRequest) => {
+      if (request.url.hostname === 'wx1.sinaimg.cn') {
+        return {
+          bodyBytes: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+          contentType: 'image/jpeg',
+          statusCode: 200,
+        };
+      }
+      return metadataUpstream(request);
+    });
+    const resolveDns = vi.fn(async (hostname: string) =>
+      hostname === 'wx1.sinaimg.cn'
+        ? [{ address: '127.0.0.1', family: 4 as const }]
+        : [{ address: '8.8.8.8', family: 4 as const }],
+    );
+    const { app } = createInspectorApp({ resolveDns, upstream });
+    const preview = await app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+      url: '/api/previews',
+    });
+
+    const thumbnail = await requestThumbnail(app, preview);
+
+    expect(thumbnail.statusCode).toBe(502);
+  });
+
+  it('revalidates DNS after an allowed thumbnail redirect', async () => {
+    const image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const metadataUpstream = createWeiboUpstream();
+    const upstream = vi.fn(async (request: PinnedHttpRequest) => {
+      if (request.url.hostname === 'wx1.sinaimg.cn') {
+        return { location: 'https://wx2.sinaimg.cn/cover.jpg', statusCode: 302 };
+      }
+      if (request.url.hostname === 'wx2.sinaimg.cn') {
+        const pinnedToSecondHost = request.approvedAddresses.some(
+          ({ address }) => address === '1.1.1.1',
+        );
+        return pinnedToSecondHost
+          ? { bodyBytes: image, contentType: 'image/jpeg', statusCode: 200 }
+          : { statusCode: 502 };
+      }
+      return metadataUpstream(request);
+    });
+    const resolveDns = vi.fn(async (hostname: string) => [
+      { address: hostname === 'wx2.sinaimg.cn' ? '1.1.1.1' : '8.8.8.8', family: 4 as const },
+    ]);
+    const { app } = createInspectorApp({ resolveDns, upstream });
+    const preview = await app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+      url: '/api/previews',
+    });
+
+    const thumbnail = await requestThumbnail(app, preview);
+
+    expect(thumbnail.statusCode).toBe(200);
+    expect(thumbnail.rawPayload).toEqual(image);
+  });
+
+  it('rejects a thumbnail after more than three redirects', async () => {
+    const metadataUpstream = createWeiboUpstream();
+    const upstream = vi.fn(async (request: PinnedHttpRequest) => {
+      if (request.url.hostname.endsWith('.sinaimg.cn')) {
+        const hop = Number(request.url.searchParams.get('hop') ?? '0');
+        return {
+          location: `https://wx1.sinaimg.cn/cover.jpg?hop=${hop + 1}`,
+          statusCode: 302,
+        };
+      }
+      return metadataUpstream(request);
+    });
+    const { app } = createInspectorApp({ upstream });
+    const preview = await app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+      url: '/api/previews',
+    });
+
+    const thumbnail = await requestThumbnail(app, preview);
+
+    expect(thumbnail.statusCode).toBe(502);
+  });
+
+  it('coalesces concurrent thumbnail requests and caches the result', async () => {
+    const image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const metadataUpstream = createWeiboUpstream();
+    let releaseFirstRequest: (() => void) | undefined;
+    let markFirstRequestStarted: (() => void) | undefined;
+    const firstRequestStarted = new Promise<void>((resolve) => {
+      markFirstRequestStarted = resolve;
+    });
+    let firstImageRequest = true;
+    const upstream = vi.fn(async (request: PinnedHttpRequest) => {
+      if (request.url.hostname !== 'wx1.sinaimg.cn') return metadataUpstream(request);
+      if (!firstImageRequest) return { statusCode: 503 };
+      firstImageRequest = false;
+      markFirstRequestStarted?.();
+      await new Promise<void>((resolve) => {
+        releaseFirstRequest = resolve;
+      });
+      return { bodyBytes: image, contentType: 'image/jpeg', statusCode: 200 };
+    });
+    const { app } = createInspectorApp({ upstream });
+    const preview = await app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+      url: '/api/previews',
+    });
+    const first = requestThumbnail(app, preview);
+    await firstRequestStarted;
+    const second = requestThumbnail(app, preview);
+    releaseFirstRequest?.();
+    const [firstResponse, secondResponse] = await Promise.all([first, second]);
+    const cachedResponse = await requestThumbnail(app, preview);
+
+    expect(firstResponse.statusCode).toBe(200);
+    expect(secondResponse.statusCode).toBe(200);
+    expect(cachedResponse.statusCode).toBe(200);
+    expect(cachedResponse.rawPayload).toEqual(image);
+  });
+
+  it('queues thumbnail requests beyond the upstream concurrency limit', async () => {
+    const pending: Array<() => void> = [];
+    const image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    let activeImageRequests = 0;
+    const { app } = createApp({
+      inspectVideo: vi.fn(async ({ url }) => ({
+        ...createSuccessfulVideoInspection(),
+        thumbnailUrl: `https://${url.pathname.split(':').at(-1)}.sinaimg.cn/cover.jpg`,
+      })),
+      requestPinnedHttp: vi.fn(async (request) => {
+        if (request.url.hostname === 'weibo.com') return { statusCode: 200 };
+        activeImageRequests += 1;
+        if (activeImageRequests > 2) return { statusCode: 503 };
+        if (request.url.hostname !== 'third.sinaimg.cn') {
+          await new Promise<void>((resolve) => pending.push(resolve));
+        }
+        activeImageRequests -= 1;
+        return { bodyBytes: image, contentType: 'image/jpeg', statusCode: 200 };
+      }),
+    });
+    const previews = await Promise.all(
+      ['first', 'second', 'third'].map(async (id) => {
+        return app.inject({
+          method: 'POST',
+          payload: { url: `https://weibo.com/tv/show/1034:${id}` },
+          url: '/api/previews',
+        });
+      }),
+    );
+    const [firstPreview, secondPreview, thirdPreview] = previews;
+    if (!firstPreview || !secondPreview || !thirdPreview) {
+      throw new Error('Expected three preview responses');
+    }
+
+    const first = requestThumbnail(app, firstPreview, '203.0.113.1');
+    const second = requestThumbnail(app, secondPreview, '203.0.113.2');
+    await vi.waitFor(() => expect(pending).toHaveLength(2));
+    const third = requestThumbnail(app, thirdPreview, '203.0.113.3');
+    pending.shift()?.();
+    const queued = await third;
+
+    expect(queued.statusCode).toBe(200);
+    pending.splice(0).forEach((resolve) => resolve());
+    await Promise.all([first, second]);
+  });
+
+  it('allows only one distinct upstream thumbnail request per client', async () => {
+    let releaseFirstRequest: (() => void) | undefined;
+    let markFirstRequestStarted: (() => void) | undefined;
+    const firstRequestStarted = new Promise<void>((resolve) => {
+      markFirstRequestStarted = resolve;
+    });
+    const image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const { app } = createApp({
+      inspectVideo: vi.fn(async ({ url }) => ({
+        ...createSuccessfulVideoInspection(),
+        thumbnailUrl: `https://${url.pathname.split(':').at(-1)}.sinaimg.cn/cover.jpg`,
+      })),
+      requestPinnedHttp: vi.fn(async (request) => {
+        if (request.url.hostname === 'weibo.com') return { statusCode: 200 };
+        markFirstRequestStarted?.();
+        await new Promise<void>((resolve) => {
+          releaseFirstRequest = resolve;
+        });
+        return { bodyBytes: image, contentType: 'image/jpeg', statusCode: 200 };
+      }),
+    });
+    const previews = await Promise.all(
+      ['first', 'second'].map((id) =>
+        app.inject({
+          method: 'POST',
+          payload: { url: `https://weibo.com/tv/show/1034:${id}` },
+          url: '/api/previews',
+        }),
+      ),
+    );
+    const [firstPreview, secondPreview] = previews;
+    if (!firstPreview || !secondPreview) throw new Error('Expected two preview responses');
+
+    const first = requestThumbnail(app, firstPreview, '203.0.113.10');
+    await firstRequestStarted;
+    const second = await requestThumbnail(app, secondPreview, '203.0.113.10');
+    releaseFirstRequest?.();
+
+    expect(second.statusCode).toBe(503);
+    expect((await first).statusCode).toBe(200);
+  });
+
+  it('rejects thumbnail URLs outside the Sina image host allowlist', async () => {
+    const inspection = createSuccessfulVideoInspection();
+    const { app } = createApp({
+      inspectVideo: vi.fn(async () => ({
+        ...inspection,
+        thumbnailUrl: 'https://example.com/cover.jpg',
+      })),
+    });
+
+    const response = await app.inject({
+      method: 'POST',
+      payload: { url: 'https://weibo.com/tv/show/1034:5054085358092320' },
+      url: '/api/previews',
+    });
+
+    expect(response.statusCode).toBe(502);
+    expect(response.json()).toMatchObject({ error: { code: 'UPSTREAM_FAILURE' } });
+  });
+
+  it('rejects invalid thumbnail proxy tokens without contacting the upstream host', async () => {
+    const { app } = createApp();
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/thumbnails/invalid',
+    });
+
+    expect(response.statusCode).toBe(404);
   });
 
   it('creates an anonymous visitor session when Weibo redirects public metadata requests', async () => {

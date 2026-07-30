@@ -1,0 +1,11 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /protected-downloads/
+
+User-agent: OAI-SearchBot
+Allow: /
+Disallow: /api/
+Disallow: /protected-downloads/
+
+Sitemap: https://wb.ifnet.top/sitemap.xml

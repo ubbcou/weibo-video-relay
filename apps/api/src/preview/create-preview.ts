@@ -13,9 +13,11 @@ import {
   type ExternalServices,
   type VideoFormat,
 } from '../runtime/external-services.js';
-import { resolvePublicAddresses, SafeDnsError } from '../runtime/safe-dns.js';
+import { PinnedRedirectError, requestPinnedRedirects } from '../runtime/pinned-redirects.js';
+import { SafeDnsError } from '../runtime/safe-dns.js';
 import { isWeiboVisitorRedirect } from '../runtime/weibo-inspector.js';
 import { PREVIEW_RESOLUTION_TIMEOUT_MS, PREVIEW_TOKEN_TTL_MS } from './preview-constants.js';
+import { createThumbnailProxyAccess } from './thumbnail-proxy.js';
 import { signPreviewToken } from './preview-token.js';
 
 const MAX_REDIRECTS = 5;
@@ -68,7 +70,7 @@ export interface CachedPreview {
 
 type PreviewResult =
   | {
-      body: Omit<PreviewSuccessResponse, 'quota'>;
+      body: PreviewResponse;
       cachedPreview: CachedPreview;
       statusCode: 200;
     }
@@ -82,6 +84,10 @@ class PreviewError extends Error {
     super(ERROR_MESSAGES[code]);
   }
 }
+
+export type PreviewResponse = Omit<PreviewSuccessResponse, 'quota'> & {
+  thumbnailToken: string;
+};
 
 export async function createPreview(options: CreatePreviewOptions): Promise<PreviewResult> {
   try {
@@ -127,8 +133,9 @@ export function createPreviewFromCache(
   preview: CachedPreview,
   now: number,
   tokenSecret: string,
-): Omit<PreviewSuccessResponse, 'quota'> {
+): PreviewResponse {
   const expiresAt = now + PREVIEW_TOKEN_TTL_MS;
+  const thumbnail = createThumbnailProxyAccess(preview.thumbnailUrl, expiresAt, tokenSecret);
   const previewToken = signPreviewToken(
     {
       expiresAt,
@@ -152,7 +159,8 @@ export function createPreviewFromCache(
     resolution: preview.resolution,
     selectedFormat: preview.formatId,
     sizeKnown: preview.sizeKnown,
-    thumbnailUrl: preview.thumbnailUrl,
+    thumbnailToken: thumbnail.token,
+    thumbnailUrl: thumbnail.url,
     title: preview.title,
     videoId: preview.videoId,
   };
@@ -196,48 +204,35 @@ async function followRedirects(
   externalServices: ExternalServices,
   signal: AbortSignal,
 ): Promise<{ addresses: readonly DnsAddress[]; finalUrl: URL }> {
-  let currentUrl = initialUrl;
-
-  for (let redirectCount = 0; ; redirectCount += 1) {
-    validateUrl(currentUrl);
-    const addresses = await resolveSafeAddresses(externalServices, currentUrl.hostname, signal);
-    const response = await externalServices.requestPinnedHttp({
-      approvedAddresses: addresses,
-      method: 'GET',
+  try {
+    const { addresses, response, url } = await requestPinnedRedirects({
+      externalServices,
+      initialUrl,
+      maxRedirects: MAX_REDIRECTS,
+      request: { method: 'GET' },
       signal,
-      url: currentUrl,
+      stopRedirect: (currentResponse, currentUrl) =>
+        isWeiboVisitorRedirect(currentResponse.location, currentUrl),
+      validateUrl,
     });
-
     if (response.statusCode < 300 || response.statusCode >= 400) {
       if (response.statusCode < 200 || response.statusCode >= 400) {
         throw new PreviewError('UPSTREAM_FAILURE', 502);
       }
-      return { addresses, finalUrl: currentUrl };
+      return { addresses, finalUrl: url };
     }
-
-    if (!response.location) throw new PreviewError('UPSTREAM_FAILURE', 502);
-    if (isWeiboVisitorRedirect(response.location, currentUrl)) {
-      return { addresses, finalUrl: currentUrl };
+    if (isWeiboVisitorRedirect(response.location, url)) {
+      return { addresses, finalUrl: url };
     }
-    if (redirectCount >= MAX_REDIRECTS) {
-      throw new PreviewError('TOO_MANY_REDIRECTS', 400);
-    }
-
-    currentUrl = new URL(response.location, currentUrl);
-  }
-}
-
-async function resolveSafeAddresses(
-  externalServices: ExternalServices,
-  hostname: string,
-  signal: AbortSignal,
-): Promise<readonly DnsAddress[]> {
-  try {
-    return await resolvePublicAddresses(externalServices.resolveDns, hostname, signal);
+    throw new PreviewError('UPSTREAM_FAILURE', 502);
   } catch (error) {
     if (error instanceof SafeDnsError && error.failure === 'unsafe_address') {
       throw new PreviewError('UNSAFE_ADDRESS', 403);
     }
+    if (error instanceof PinnedRedirectError && error.failure === 'too_many_redirects') {
+      throw new PreviewError('TOO_MANY_REDIRECTS', 400);
+    }
+    if (error instanceof PreviewError) throw error;
     throw new PreviewError('UPSTREAM_FAILURE', 502);
   }
 }

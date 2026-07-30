@@ -44,6 +44,46 @@ test('页面用用户可理解的文案展示解析与下载可用情况', async
   await expect(page.getByText('本分钟还可用 9 次')).toBeVisible();
 });
 
+test('同源封面代理返回图片后浏览器会完成解码展示', async ({ page }) => {
+  const routeId = 'browser-cover';
+  const thumbnailCookieName = `__Secure-thumbnail_token_${routeId}`;
+  const thumbnailToken = 'browser-thumbnail-token';
+  let receivedThumbnailCookie = '';
+  await page.route('**/api/tasks/quota', async (route) => {
+    await route.fulfill({ json: availableQuota });
+  });
+  await page.route('**/api/previews', async (route) => {
+    await route.fulfill({
+      headers: {
+        'set-cookie': `${thumbnailCookieName}=${thumbnailToken}; HttpOnly; Secure; SameSite=Strict; Path=/api/thumbnails/${routeId}; Max-Age=300`,
+      },
+      json: { ...preview, thumbnailUrl: `/api/thumbnails/${routeId}` },
+    });
+  });
+  await page.route(`**/api/thumbnails/${routeId}`, async (route) => {
+    receivedThumbnailCookie = route.request().headers()['cookie'] ?? '';
+    if (!receivedThumbnailCookie.includes(`${thumbnailCookieName}=${thumbnailToken}`)) {
+      await route.fulfill({ status: 404 });
+      return;
+    }
+    await route.fulfill({
+      body: Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64'),
+      contentType: 'image/gif',
+      status: 200,
+    });
+  });
+
+  await page.goto('/');
+  await page.getByLabel('微博视频链接').fill('https://weibo.com/tv/show/1034:test');
+  await page.getByRole('button', { name: '安全解析' }).click();
+
+  const cover = page.getByRole('img', { name: '视频封面' });
+  await expect(cover).toBeVisible();
+  await expect(cover).toHaveJSProperty('complete', true);
+  await expect(cover).toHaveJSProperty('naturalWidth', 1);
+  expect(receivedThumbnailCookie).toContain(`${thumbnailCookieName}=${thumbnailToken}`);
+});
+
 test('下载额度暂不可用时仍展示解析额度的具体重置时间', async ({ page }) => {
   await page.route('**/api/tasks/quota', async (route) => {
     await route.fulfill({ status: 503 });
