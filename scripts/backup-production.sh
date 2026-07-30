@@ -62,7 +62,40 @@ compose() {
 }
 
 resume_services() {
-  compose up -d >/dev/null 2>&1 || true
+  compose start redis
+  compose start api worker
+  if [ "$deployment_mode" = standalone ]; then
+    compose start edge certbot-renew
+  else
+    compose start edge
+  fi
+
+  for service in redis api worker edge; do
+    wait_for_healthy "$service"
+  done
+}
+
+wait_for_healthy() {
+  service=$1
+  attempts=0
+  while [ "$attempts" -lt 60 ]; do
+    container_id=$(compose ps -q "$service")
+    if [ -n "$container_id" ]; then
+      status=$(
+        docker inspect \
+          --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
+          "$container_id"
+      )
+      case "$status" in
+        healthy | running) return 0 ;;
+      esac
+    fi
+    attempts=$((attempts + 1))
+    sleep 2
+  done
+
+  echo "Timed out waiting for $service to recover after backup" >&2
+  return 1
 }
 trap resume_services EXIT HUP INT TERM
 

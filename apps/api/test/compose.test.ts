@@ -99,4 +99,16 @@ describe('Docker Compose degradation boundary', () => {
     expect(hostNginx).toContain('/etc/letsencrypt/live/wb.ifnet.top/fullchain.pem');
     expect(defaultHost).toContain('ssl_reject_handshake on;');
   });
+
+  it('restarts the existing production containers after a state backup', async () => {
+    const backup = await readFile(
+      new URL('../../../scripts/backup-production.sh', import.meta.url),
+      'utf8',
+    );
+
+    expect(backup).toContain('compose start redis');
+    expect(backup).toContain('compose start api worker');
+    expect(backup).toContain('wait_for_healthy "$service"');
+    expect(backup).not.toContain('compose up -d >/dev/null 2>&1 || true');
+  });
 });

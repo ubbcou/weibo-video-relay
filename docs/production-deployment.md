@@ -301,6 +301,10 @@ sudo ls -la /var/backups/wb-ifnet/<UTC_TIMESTAMP>
 sudo sha256sum -c /var/backups/wb-ifnet/<UTC_TIMESTAMP>/SHA256SUMS
 ```
 
+备份脚本使用 `docker compose start` 恢复备份前已经存在的容器和不可变镜像，并等待 Redis、API、
+Worker 和 edge 重新健康；不得改成未携带发布镜像变量的普通 `compose up`，否则可能错误构建
+默认本地镜像。
+
 把备份复制到异机加密存储，并设置生命周期。恢复前先停止服务，确认目标卷为空，再逐个解包：
 
 ```bash
