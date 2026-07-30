@@ -8,12 +8,15 @@ export interface PinnedHttpRequest {
   body?: string;
   headers?: Readonly<Record<string, string>>;
   method?: 'GET' | 'HEAD' | 'POST';
+  responseType?: 'bytes' | 'text';
   signal: AbortSignal;
   url: URL;
 }
 
 export interface PinnedHttpResponse {
   body?: string;
+  bodyBytes?: Buffer;
+  contentType?: string;
   location?: string;
   statusCode: number;
 }

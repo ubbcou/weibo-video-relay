@@ -107,8 +107,14 @@ async function sendPinnedHttpRequest(request: PinnedHttpRequest): Promise<Pinned
           chunks.push(chunk);
         });
         response.once('end', () => {
+          const bodyBytes = Buffer.concat(chunks);
+          const contentType = Array.isArray(response.headers['content-type'])
+            ? response.headers['content-type'][0]
+            : response.headers['content-type'];
           resolve({
-            body: Buffer.concat(chunks).toString('utf8'),
+            body: request.responseType === 'bytes' ? undefined : bodyBytes.toString('utf8'),
+            bodyBytes: request.responseType === 'bytes' ? bodyBytes : undefined,
+            contentType,
             location: response.headers.location,
             statusCode: response.statusCode ?? 502,
           });

@@ -7,7 +7,6 @@ import {
   millisecondsUntilNextShanghaiDay,
   type DownloadTaskResponse,
   type PreviewQuota,
-  type PreviewSuccessResponse,
   type ReadyHealthResponse,
 } from '@ifnet/contracts';
 import { fingerprintIp, noopLogger, type StructuredLogger } from '@ifnet/observability';
@@ -23,11 +22,17 @@ import {
   createPreview,
   createPreviewFromCache,
   type CachedPreview,
+  type PreviewResponse,
 } from './preview/create-preview.js';
 import {
   createMemoryPreviewProtectionStore,
   type PreviewProtectionStore,
 } from './preview/preview-protection.js';
+import {
+  createThumbnailProxy,
+  ThumbnailProxyError,
+  thumbnailTokenCookieName,
+} from './preview/thumbnail-proxy.js';
 import { PreviewTokenError, verifyPreviewToken } from './preview/preview-token.js';
 
 const TASK_COOKIE_MAX_AGE_SECONDS = 2 * 24 * 60 * 60;
@@ -48,6 +53,8 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
   const observability = dependencies.observability ?? noopLogger;
   const logIpSecret = dependencies.logIpSecret ?? 'development-log-ip-secret';
   const clientIpHash = (ip: string) => fingerprintIp(ip, logIpSecret);
+  const tokenSecret = dependencies.previewTokenSecret ?? 'development-preview-token-secret';
+  const thumbnailProxy = createThumbnailProxy(dependencies.externalServices, tokenSecret);
   app.decorate('externalServices', dependencies.externalServices);
 
   if (dependencies.downloadTasks) {
@@ -108,13 +115,10 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
         });
     }
 
-    const tokenSecret = dependencies.previewTokenSecret ?? 'development-preview-token-secret';
     const cacheKey = normalizePreviewUrl(request.body?.url);
     const cachedPreview = await previewProtection.getCachedPreview(cacheKey, now);
     if (cachedPreview) {
-      return reply
-        .code(200)
-        .send(createCachedPreviewResponse(cachedPreview, now, tokenSecret, quota.quota));
+      return sendCachedPreviewResponse(reply, cachedPreview, now, tokenSecret, quota.quota);
     }
 
     const leaseId = randomUUID();
@@ -124,11 +128,13 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
       const currentTime = dependencies.externalServices.now();
       const completedPreview = await previewProtection.getCachedPreview(cacheKey, currentTime);
       if (completedPreview) {
-        return reply
-          .code(200)
-          .send(
-            createCachedPreviewResponse(completedPreview, currentTime, tokenSecret, quota.quota),
-          );
+        return sendCachedPreviewResponse(
+          reply,
+          completedPreview,
+          currentTime,
+          tokenSecret,
+          quota.quota,
+        );
       }
       acquisition = await previewProtection.tryAcquireResolution(cacheKey, leaseId, currentTime);
     }
@@ -153,16 +159,13 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
       const acquiredAt = dependencies.externalServices.now();
       const acquiredCachedPreview = await previewProtection.getCachedPreview(cacheKey, acquiredAt);
       if (acquiredCachedPreview) {
-        return reply
-          .code(200)
-          .send(
-            createCachedPreviewResponse(
-              acquiredCachedPreview,
-              acquiredAt,
-              tokenSecret,
-              quota.quota,
-            ),
-          );
+        return sendCachedPreviewResponse(
+          reply,
+          acquiredCachedPreview,
+          acquiredAt,
+          tokenSecret,
+          quota.quota,
+        );
       }
 
       const abortController = new AbortController();
@@ -200,6 +203,7 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
           result.cachedPreview,
           dependencies.externalServices.now() + PREVIEW_CACHE_TTL_MS,
         );
+        return sendPreviewResponse(reply, result.body, quota.quota);
       }
 
       return reply.code(result.statusCode).send({ ...result.body, quota: quota.quota });
@@ -208,12 +212,46 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
     }
   });
 
+  app.get<{ Params: { routeId: string } }>('/api/thumbnails/:routeId', async (request, reply) => {
+    const token = readCookie(
+      request.headers.cookie,
+      thumbnailTokenCookieName(request.params.routeId),
+    );
+    try {
+      const thumbnail = await thumbnailProxy.fetch(
+        request.params.routeId,
+        token ?? '',
+        dependencies.externalServices.now(),
+        clientIpHash(request.ip),
+      );
+      return reply
+        .header('Cache-Control', 'private, max-age=300')
+        .type(thumbnail.contentType)
+        .send(thumbnail.body);
+    } catch (error) {
+      const invalidToken =
+        error instanceof ThumbnailProxyError && error.failure === 'invalid_token';
+      const capacity = error instanceof ThumbnailProxyError && error.failure === 'capacity';
+      if (capacity) {
+        observability.warn('thumbnail.capacity_rejected', {
+          clientIpHash: clientIpHash(request.ip),
+        });
+        return reply.header('Retry-After', '1').code(503).send();
+      }
+      if (!invalidToken) {
+        observability.warn('thumbnail.upstream_failed', {
+          clientIpHash: clientIpHash(request.ip),
+        });
+      }
+      return reply.code(invalidToken ? 404 : 502).send();
+    }
+  });
+
   app.post<{ Body: { previewToken?: unknown } }>('/api/tasks', async (request, reply) => {
     if (!dependencies.downloadTasks) {
       return sendDownloadUnavailable(reply);
     }
 
-    const tokenSecret = dependencies.previewTokenSecret ?? 'development-preview-token-secret';
     try {
       if (typeof request.body?.previewToken !== 'string') throw new PreviewTokenError('invalid');
       const now = dependencies.externalServices.now();
@@ -388,7 +426,10 @@ function readTaskToken(
 }
 
 function readTaskTokenCookie(cookie: string | undefined, taskId: string): string | undefined {
-  const cookieName = taskTokenCookieName(taskId);
+  return readCookie(cookie, taskTokenCookieName(taskId));
+}
+
+function readCookie(cookie: string | undefined, cookieName: string): string | undefined {
   return cookie
     ?.split(';')
     .map((part) => part.trim())
@@ -488,13 +529,40 @@ function sendDownloadAdmissionError(reply: FastifyReply, error: DownloadAdmissio
     });
 }
 
-function createCachedPreviewResponse(
+function sendCachedPreviewResponse(
+  reply: FastifyReply,
   preview: CachedPreview,
   now: number,
   tokenSecret: string,
   quota: PreviewQuota,
-): PreviewSuccessResponse {
-  return { ...createPreviewFromCache(preview, now, tokenSecret), quota };
+): FastifyReply {
+  try {
+    return sendPreviewResponse(reply, createPreviewFromCache(preview, now, tokenSecret), quota);
+  } catch {
+    return reply.code(502).send({
+      error: {
+        code: 'UPSTREAM_FAILURE',
+        message: '微博视频解析暂时失败，请稍后重试。',
+      },
+      quota,
+    });
+  }
+}
+
+function sendPreviewResponse(
+  reply: FastifyReply,
+  preview: PreviewResponse,
+  quota: PreviewQuota,
+): FastifyReply {
+  const { thumbnailToken, ...body } = preview;
+  const routeId = body.thumbnailUrl.split('/').at(-1) ?? '';
+  return reply
+    .header(
+      'Set-Cookie',
+      `${thumbnailTokenCookieName(routeId)}=${thumbnailToken}; HttpOnly; Secure; SameSite=Strict; Path=${body.thumbnailUrl}; Max-Age=300`,
+    )
+    .code(200)
+    .send({ ...body, quota });
 }
 
 function normalizePreviewUrl(rawUrl: unknown): string {

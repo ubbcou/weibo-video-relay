@@ -65,9 +65,35 @@ describe('production Nginx security headers', () => {
       expect(response.headers['strict-transport-security']).toBeUndefined();
     }
   });
+
+  it('does not write thumbnail tokens to either production Nginx access log', async () => {
+    const token = 'sensitive-thumbnail-token';
+    const path = '/api/thumbnails/public-route-id';
+    const headers = { cookie: `__Secure-thumbnail_token_public-route-id=${token}` };
+    const standalone = await startStandaloneTlsNginx();
+    await getHttpResponse(standalone.httpPort, path, headers);
+    await getHttpsResponse(standalone.tlsPort, path, headers);
+
+    const hostChain = await startHostProxyChain();
+    await getHttpResponse(hostChain.outerHttpPort, path, headers);
+    await getHttpsResponse(hostChain.outerPort, path, headers);
+
+    for (const containerName of [
+      standalone.containerName,
+      hostChain.innerContainerName,
+      hostChain.outerContainerName,
+    ]) {
+      const { stderr, stdout } = await execFileAsync('docker', ['logs', containerName]);
+      expect(`${stdout}\n${stderr}`).not.toContain(token);
+    }
+  });
 });
 
-async function startStandaloneTlsNginx(): Promise<{ httpPort: string; tlsPort: string }> {
+async function startStandaloneTlsNginx(): Promise<{
+  containerName: string;
+  httpPort: string;
+  tlsPort: string;
+}> {
   const temporaryDirectory = await mkdtemp(join(tmpdir(), 'ifnet-nginx-security-'));
   temporaryDirectories.push(temporaryDirectory);
   const certificatePath = join(temporaryDirectory, 'fullchain.pem');
@@ -112,11 +138,13 @@ async function startStandaloneTlsNginx(): Promise<{ httpPort: string; tlsPort: s
     waitForPublishedPort(containerName, '443/tcp'),
   ]);
   await Promise.all([waitForHttp(httpPort), waitForHttps(tlsPort, containerName)]);
-  return { httpPort, tlsPort };
+  return { containerName, httpPort, tlsPort };
 }
 
 async function startHostProxyChain(): Promise<{
+  innerContainerName: string;
   innerPort: string;
+  outerContainerName: string;
   outerHttpPort: string;
   outerPort: string;
 }> {
@@ -208,7 +236,13 @@ async function startHostProxyChain(): Promise<{
     waitForPublishedPort(outerContainerName, '443/tcp'),
   ]);
   await waitForHttps(outerPort, outerContainerName);
-  return { innerPort, outerHttpPort, outerPort };
+  return {
+    innerContainerName,
+    innerPort,
+    outerContainerName,
+    outerHttpPort,
+    outerPort,
+  };
 }
 
 async function createCertificate(certificatePath: string, privateKeyPath: string): Promise<void> {
@@ -280,11 +314,12 @@ async function waitForHttps(port: string, containerName: string): Promise<void> 
 async function getHttpsResponse(
   port: string,
   path: string,
+  headers: Readonly<Record<string, string>> = {},
 ): Promise<{ headers: Record<string, string | string[] | undefined>; statusCode?: number }> {
   return await new Promise((resolve, reject) => {
     const clientRequest = httpsRequest(
       {
-        headers: { host: 'test.local' },
+        headers: { host: 'test.local', ...headers },
         host: '127.0.0.1',
         path,
         port,
@@ -306,11 +341,12 @@ async function getHttpsResponse(
 async function getHttpResponse(
   port: string,
   path: string,
+  headers: Readonly<Record<string, string>> = {},
 ): Promise<{ headers: Record<string, string | string[] | undefined>; statusCode?: number }> {
   return await new Promise((resolve, reject) => {
     const clientRequest = httpRequest(
       {
-        headers: { host: 'test.local' },
+        headers: { host: 'test.local', ...headers },
         host: '127.0.0.1',
         path,
         port,
