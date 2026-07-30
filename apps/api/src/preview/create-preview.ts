@@ -2,6 +2,7 @@ import { isIP } from 'node:net';
 
 import {
   DOWNLOAD_MAX_FILE_BYTES,
+  SUPPORTED_WEIBO_HOSTS,
   type ApiErrorResponse,
   type PreviewErrorCode,
   type PreviewSuccessResponse,
@@ -21,14 +22,7 @@ import { createThumbnailProxyAccess } from './thumbnail-proxy.js';
 import { signPreviewToken } from './preview-token.js';
 
 const MAX_REDIRECTS = 5;
-const ALLOWED_HOSTS = new Set([
-  'm.weibo.cn',
-  'video.weibo.com',
-  'weibo.cn',
-  'weibo.com',
-  'www.weibo.com',
-  't.cn',
-]);
+const ALLOWED_HOSTS = new Set<string>(SUPPORTED_WEIBO_HOSTS);
 
 type ResolutionErrorCode = Exclude<
   PreviewErrorCode,

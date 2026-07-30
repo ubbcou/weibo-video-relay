@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 
 import {
   millisecondsUntilNextShanghaiDay,
@@ -11,9 +11,10 @@ import {
   type PreviewQuota,
   type PreviewSuccessResponse,
 } from '@ifnet/contracts';
-import { Alert, Button, ConfigProvider, Input, Progress, Spin } from 'antd';
+import { Alert, Button, ConfigProvider, Input, Progress, Spin, type InputRef } from 'antd';
 
 import { formatPreviewErrorMessage } from './preview-error.js';
+import { INVALID_WEIBO_URL_MESSAGE, isSupportedWeiboUrl } from './weibo-url.js';
 
 const TASK_STORAGE_KEY = 'ifnet:weibo-download-tasks:v1';
 const MAX_LOCAL_TASKS = 5;
@@ -45,12 +46,14 @@ type TaskState =
 
 export function App() {
   const [url, setUrl] = useState('');
+  const [urlError, setUrlError] = useState<string>();
   const [state, setState] = useState<PreviewState>({ status: 'idle' });
   const [quota, setQuota] = useState<PreviewQuota>();
   const [downloadQuota, setDownloadQuota] = useState<DownloadQuota>();
   const [taskState, setTaskState] = useState<TaskState>({ status: 'idle' });
   const [storedTasks, setStoredTasks] = useState<StoredTask[]>(readStoredTasks);
   const [storageDay, setStorageDay] = useState(() => shanghaiDay(Date.now()));
+  const urlInputRef = useRef<InputRef>(null);
 
   const refreshDownloadQuota = useCallback(async () => {
     try {
@@ -113,13 +116,26 @@ export function App() {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (url.trim() === '' || state.status === 'loading') return;
+    if (state.status === 'loading') return;
+    const normalizedUrl = url.trim();
+    if (normalizedUrl === '') {
+      setUrlError('请先粘贴微博视频链接。');
+      urlInputRef.current?.focus();
+      return;
+    }
+    if (!isSupportedWeiboUrl(normalizedUrl)) {
+      setUrlError(INVALID_WEIBO_URL_MESSAGE);
+      setState({ status: 'idle' });
+      urlInputRef.current?.focus();
+      return;
+    }
 
+    setUrlError(undefined);
     setState({ status: 'loading' });
     setTaskState({ status: 'idle' });
     try {
       const response = await fetch('/api/previews', {
-        body: JSON.stringify({ url: url.trim() }),
+        body: JSON.stringify({ url: normalizedUrl }),
         headers: { 'content-type': 'application/json' },
         method: 'POST',
       });
@@ -127,14 +143,16 @@ export function App() {
       if ('quota' in result && result.quota) setQuota(result.quota);
 
       if (!response.ok || 'error' in result) {
+        const code = 'error' in result ? result.error.code : undefined;
         setState({
-          code: 'error' in result ? result.error.code : undefined,
+          code,
           message:
             'error' in result
               ? formatPreviewErrorMessage(result.error)
               : '视频解析失败，请稍后重试。',
           status: 'error',
         });
+        if (code === 'INVALID_URL') urlInputRef.current?.focus();
         return;
       }
       setState({ preview: result, status: 'success' });
@@ -181,13 +199,31 @@ export function App() {
 
   const activeTaskId = taskState.status === 'created' ? taskState.record.taskId : undefined;
   const historicalTasks = storedTasks.filter((task) => task.taskId !== activeTaskId);
+  const invalidPreviewUrl = state.status === 'error' && state.code === 'INVALID_URL';
+  const inputError = urlError ?? (invalidPreviewUrl ? state.message : undefined);
+  const previewFeedback = inputError
+    ? {
+        id: 'weibo-url-error',
+        message: inputError,
+        title: inputError === INVALID_WEIBO_URL_MESSAGE ? '链接格式不正确' : '请粘贴链接',
+      }
+    : state.status === 'error'
+      ? {
+          id: 'weibo-service-error',
+          message: state.message,
+          title: errorTitle(state.code),
+        }
+      : undefined;
+  const inputDescribedBy = ['weibo-url-guidance', inputError ? 'weibo-url-error' : undefined]
+    .filter(Boolean)
+    .join(' ');
 
   return (
     <ConfigProvider
       theme={{
         token: {
           borderRadius: 3,
-          colorPrimary: '#d9512c',
+          colorPrimary: '#b84424',
           fontFamily: 'PingFang SC, Microsoft YaHei, sans-serif',
         },
       }}
@@ -198,7 +234,7 @@ export function App() {
             <img className="brand-mark" src="/logo.svg" alt="" width="34" height="34" />
             <span>Video Relay</span>
           </a>
-          <span className="build-label">安全预览 · PUBLIC BETA</span>
+          <span className="build-label">公开微博 · 公测版</span>
         </header>
 
         <section className="preview-workspace" aria-labelledby="page-title">
@@ -209,7 +245,7 @@ export function App() {
               <span>再保存。</span>
             </h1>
             <p className="hero-copy">
-              粘贴公开微博视频地址。我们会逐跳检查链接，并自动选择 500 MB 内的最高可用画质。
+              粘贴公开微博链接，先查看封面、时长、画质和文件大小。确认后再生成临时下载文件。
             </p>
 
             <form className="url-form" onSubmit={handleSubmit}>
@@ -217,11 +253,19 @@ export function App() {
               <div className="url-controls">
                 <Input
                   id="weibo-url"
+                  ref={urlInputRef}
+                  aria-describedby={inputDescribedBy}
+                  aria-invalid={inputError ? true : undefined}
                   autoComplete="url"
                   inputMode="url"
-                  onChange={(event) => setUrl(event.target.value)}
-                  placeholder="https://weibo.com/... 或 https://t.cn/..."
+                  onChange={(event) => {
+                    setUrl(event.target.value);
+                    if (urlError) setUrlError(undefined);
+                    if (state.status === 'error') setState({ status: 'idle' });
+                  }}
+                  placeholder="粘贴 weibo.com 或 t.cn 视频链接"
                   size="large"
+                  status={inputError ? 'error' : undefined}
                   value={url}
                 />
                 <Button
@@ -230,29 +274,30 @@ export function App() {
                   size="large"
                   type="primary"
                 >
-                  安全解析
+                  查看视频信息
                 </Button>
               </div>
-              <p className="form-hint">仅支持无需登录即可访问的公开微博视频。</p>
+              <ul className="form-guidance" id="weibo-url-guidance" aria-label="使用说明">
+                <li>支持公开 weibo.com / t.cn 链接</li>
+                <li>查看视频信息不扣生成次数</li>
+              </ul>
+              <div className="preview-feedback">
+                {previewFeedback ? (
+                  <div className="preview-error" id={previewFeedback.id} role="alert">
+                    <strong>{previewFeedback.title}</strong>
+                    <span>{previewFeedback.message}</span>
+                  </div>
+                ) : null}
+              </div>
               {quota ? <PreviewQuotaStatus quota={quota} showResetTime={!downloadQuota} /> : null}
               {downloadQuota ? <DownloadQuotaStatus quota={downloadQuota} /> : null}
             </form>
-
-            {state.status === 'error' ? (
-              <Alert
-                className="preview-error"
-                description={state.message}
-                showIcon
-                title={errorTitle(state.code)}
-                type="error"
-              />
-            ) : null}
           </div>
 
           <div className="ticket-stage" aria-live="polite">
             {state.status === 'idle' ? <EmptyTicket /> : null}
             {state.status === 'loading' ? <LoadingTicket /> : null}
-            {state.status === 'error' ? <EmptyTicket failed /> : null}
+            {state.status === 'error' ? <EmptyTicket /> : null}
             {state.status === 'success' ? (
               <PreviewTicket
                 onCreateTask={() => void handleCreateTask(state.preview)}
@@ -292,20 +337,21 @@ export function App() {
           </section>
         ) : null}
 
-        <section className="safety-rail" aria-label="解析流程">
-          <span>01 校验来源</span>
-          <span>02 逐跳检查</span>
-          <span>03 选择画质</span>
-          <strong>预览不消耗下载额度</strong>
+        <section className="safety-rail" aria-label="使用流程">
+          <span>01 粘贴链接</span>
+          <span>02 预览信息</span>
+          <span>03 确认生成</span>
+          <span>04 下载文件</span>
+          <strong>生成后保留 30 分钟</strong>
         </section>
 
         <section className="service-facts" aria-labelledby="service-facts-title">
           <div className="section-heading">
             <div>
-              <p className="eyebrow">PRODUCT FACTS / 服务说明</p>
-              <h2 id="service-facts-title">公开微博视频下载，边界清楚。</h2>
+              <p className="eyebrow">SERVICE BOUNDARIES / 使用边界</p>
+              <h2 id="service-facts-title">支持范围与数据处理</h2>
             </div>
-            <p>IFNET Video Relay 是无需安装的 Web 工具，用于安全解析并临时保存公开微博视频。</p>
+            <p>解析和预览不会创建文件；确认生成后，下载文件仅临时保留 30 分钟。</p>
           </div>
           <dl className="fact-grid">
             <div>
@@ -350,34 +396,84 @@ function PreviewQuotaStatus({
 }
 
 function DownloadQuotaStatus({ quota }: { quota: DownloadQuota }) {
-  const unavailable =
-    quota.availability !== 'available' ||
-    quota.dailyRemaining === 0 ||
-    quota.globalQueueRemaining === 0 ||
-    quota.globalBytesRemaining === 0;
+  const capacityState = getDownloadCapacityState(quota);
   return (
     <div
-      className={`download-quota-status${unavailable ? ' is-unavailable' : ''}`}
+      className={`download-quota-status${capacityState.constrained ? ' is-unavailable' : ''}`}
       aria-live="polite"
     >
-      <div className="download-quota-heading">
-        <strong>生成下载文件</strong>
-        <span>下次恢复 {formatResetTime(quota.resetsAt)}</span>
-      </div>
-      <p>
-        今天还可生成 <strong>{quota.dailyRemaining} 次</strong>
-      </p>
-      <span>当前还可排队 {quota.globalQueueRemaining} 个任务</span>
-      <span>今天全站还可生成 {formatQuotaBytes(quota.globalBytesRemaining)}</span>
-      <span>下载存储还可用 {formatQuotaBytes(quota.storageBytesRemaining)}</span>
-      {quota.availability === 'disk_pressure' ? (
-        <span>服务器磁盘压力较高，新任务暂不可用，请稍后重试。</span>
-      ) : null}
-      {quota.availability === 'storage_full' ? (
-        <span>下载存储空间不足，请等待过期文件清理后重试。</span>
+      <details className="download-capacity">
+        <summary>
+          <span className="download-service-state">
+            <i aria-hidden="true" />
+            <strong>{capacityState.label}</strong>
+          </span>
+          <span className="download-quota-remaining">
+            今日可生成 <strong>{quota.dailyRemaining} 次</strong>
+          </span>
+          <span className="download-quota-reset">{formatResetTime(quota.resetsAt)} 重置</span>
+          <span className="download-capacity-action">容量详情</span>
+        </summary>
+        <div>
+          <span>当前还可排队 {quota.globalQueueRemaining} 个任务</span>
+          <span>今天全站还可生成 {formatQuotaBytes(quota.globalBytesRemaining)}</span>
+          <span>下载存储还可用 {formatQuotaBytes(quota.storageBytesRemaining)}</span>
+        </div>
+      </details>
+      {capacityState.detail ? (
+        <span className="download-capacity-detail">{capacityState.detail}</span>
       ) : null}
     </div>
   );
+}
+
+function getDownloadCapacityState(quota: DownloadQuota | undefined): {
+  blocksCreationReason?: string;
+  constrained: boolean;
+  detail?: string;
+  label: string;
+} {
+  if (!quota) return { constrained: false, label: '生成服务可用' };
+  if (quota.availability === 'disk_pressure') {
+    return {
+      blocksCreationReason: '磁盘压力较高，请稍后重试',
+      constrained: true,
+      detail: '服务器磁盘压力较高，新任务暂不可用，请稍后重试。',
+      label: '磁盘压力较高',
+    };
+  }
+  if (quota.availability === 'storage_full') {
+    return {
+      blocksCreationReason: '存储空间不足，请稍后重试',
+      constrained: true,
+      detail: '下载存储空间不足，请等待过期文件清理后重试。',
+      label: '存储空间不足',
+    };
+  }
+  if (quota.dailyRemaining === 0) {
+    return {
+      blocksCreationReason: '今日个人下载额度已用完',
+      constrained: true,
+      detail: '今天的个人生成次数已用完，请在额度重置后重试。',
+      label: '今日个人额度已用完',
+    };
+  }
+  if (quota.globalQueueRemaining === 0) {
+    return {
+      blocksCreationReason: '全局下载队列已满',
+      constrained: true,
+      detail: '当前排队任务已达上限，请稍后重试。',
+      label: '当前下载队列已满',
+    };
+  }
+  if (quota.globalBytesRemaining === 0) {
+    return {
+      constrained: true,
+      detail: '新的文件将在额度重置后恢复；已生成文件仍可能复用。',
+      label: '今日全站生成额度已用完',
+    };
+  }
+  return { constrained: false, label: '生成服务可用' };
 }
 
 function errorTitle(code: PreviewErrorCode | undefined): string {
@@ -385,6 +481,7 @@ function errorTitle(code: PreviewErrorCode | undefined): string {
   if (code === 'PREVIEW_DAILY_LIMIT') return '今日解析额度已用完';
   if (code === 'PREVIEW_CAPACITY') return '解析服务正在忙';
   if (code === 'PREVIEW_TIMEOUT') return '解析等待超时';
+  if (code === 'INVALID_URL') return '链接格式不正确';
   return '链接未能解析';
 }
 
@@ -399,15 +496,15 @@ function formatResetTime(value: string): string {
   }).format(new Date(value));
 }
 
-function EmptyTicket({ failed = false }: { failed?: boolean }) {
+function EmptyTicket() {
   return (
-    <div className={`empty-ticket${failed ? ' is-failed' : ''}`}>
+    <div className="empty-ticket">
       <div className="signal-disc" aria-hidden="true">
         <span />
       </div>
-      <p>{failed ? 'CHECK FAILED' : 'AWAITING LINK'}</p>
-      <strong>{failed ? '请修正链接后再次解析' : '视频信息将在这里展开'}</strong>
-      <span>标题 · 封面 · 时长 · 画质 · 大小</span>
+      <p>等待链接</p>
+      <strong>视频信息将在这里展开</strong>
+      <span>封面、时长、画质与文件大小</span>
     </div>
   );
 }
@@ -416,7 +513,7 @@ function LoadingTicket() {
   return (
     <div className="loading-ticket">
       <Spin size="large" />
-      <p>正在沿链接逐站检查…</p>
+      <p>正在检查链接并获取视频信息…</p>
       <span>通常只需几秒，请不要关闭页面。</span>
     </div>
   );
@@ -441,8 +538,8 @@ function PreviewTicket({
     <article className="preview-ticket">
       <div className="ticket-status">
         <span className="status-dot" aria-hidden="true" />
-        安全检查通过
-        <span>PREVIEW READY</span>
+        预览已就绪
+        <span>链接检查通过</span>
       </div>
       <img src={preview.thumbnailUrl} alt="视频封面" />
       <div className="ticket-copy">
@@ -491,7 +588,7 @@ function TaskAction({
   taskState: TaskState;
 }) {
   if (taskState.status === 'idle' || taskState.status === 'creating') {
-    const unavailableReason = taskCreationUnavailableReason(quota);
+    const unavailableReason = getDownloadCapacityState(quota).blocksCreationReason;
     return (
       <Button
         block
@@ -518,15 +615,6 @@ function TaskAction({
       record={taskState.record}
     />
   );
-}
-
-function taskCreationUnavailableReason(quota: DownloadQuota | undefined): string | undefined {
-  if (!quota) return undefined;
-  if (quota.availability === 'disk_pressure') return '磁盘压力较高，请稍后重试';
-  if (quota.availability === 'storage_full') return '存储空间不足，请稍后重试';
-  if (quota.dailyRemaining === 0) return '今日个人下载额度已用完';
-  if (quota.globalQueueRemaining === 0) return '全局下载队列已满';
-  return undefined;
 }
 
 function formatDownloadErrorMessage(result: DownloadApiErrorResponse): string {
