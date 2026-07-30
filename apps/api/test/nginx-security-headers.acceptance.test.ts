@@ -16,10 +16,12 @@ const execFileAsync = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const securityHeadersPath = join(repositoryRoot, 'infra/nginx/security-headers.conf');
 const containers: string[] = [];
+const networks: string[] = [];
 const temporaryDirectories: string[] = [];
 
 afterEach(async () => {
   await Promise.all(containers.splice(0).map((name) => stopContainer(name)));
+  await Promise.all(networks.splice(0).map((name) => removeNetwork(name)));
   await Promise.all(
     temporaryDirectories
       .splice(0)
@@ -118,6 +120,10 @@ async function startHostProxyChain(): Promise<{
   outerHttpPort: string;
   outerPort: string;
 }> {
+  const networkName = `ifnet-nginx-security-${randomUUID()}`;
+  await execFileAsync('docker', ['network', 'create', networkName]);
+  networks.push(networkName);
+
   const innerDirectory = await mkdtemp(join(tmpdir(), 'ifnet-nginx-host-proxy-'));
   temporaryDirectories.push(innerDirectory);
   const innerSource = await readFile(
@@ -139,6 +145,10 @@ async function startHostProxyChain(): Promise<{
     '--detach',
     '--name',
     innerContainerName,
+    '--network',
+    networkName,
+    '--network-alias',
+    'host-proxy',
     '--publish',
     '127.0.0.1::80',
     '--volume',
@@ -169,7 +179,7 @@ async function startHostProxyChain(): Promise<{
         '/etc/nginx/testcert/fullchain.pem',
       )
       .replace('/etc/letsencrypt/live/test.local/privkey.pem', '/etc/nginx/testcert/privkey.pem')
-      .replace('http://127.0.0.1:18080', `http://host.docker.internal:${innerPort}`),
+      .replace('http://127.0.0.1:18080', 'http://host-proxy:80'),
   );
 
   const outerContainerName = `ifnet-nginx-host-${randomUUID()}`;
@@ -179,8 +189,8 @@ async function startHostProxyChain(): Promise<{
     '--detach',
     '--name',
     outerContainerName,
-    '--add-host',
-    'host.docker.internal:host-gateway',
+    '--network',
+    networkName,
     '--publish',
     '127.0.0.1::80',
     '--publish',
@@ -322,5 +332,13 @@ async function stopContainer(name: string): Promise<void> {
     await execFileAsync('docker', ['rm', '--force', name]);
   } catch {
     // The container may already have stopped and removed itself.
+  }
+}
+
+async function removeNetwork(name: string): Promise<void> {
+  try {
+    await execFileAsync('docker', ['network', 'rm', name]);
+  } catch {
+    // The network may already have been removed.
   }
 }
