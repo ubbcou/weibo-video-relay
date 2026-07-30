@@ -1,0 +1,25 @@
+# IFNET Video Relay
+
+> IFNET Video Relay 是一款面向公开微博视频的安全预览与临时下载 Web 工具。
+
+Canonical URL: https://wb.ifnet.top/
+Language: zh-CN
+
+## 核心能力
+
+- 接受无需登录即可访问的公开微博长链接和 t.cn 短链接。
+- 解析前逐跳校验链接，并自动选择 500 MB 内的最高可用画质。
+- 不要求访客提供微博账号、Cookie 或其他登录凭据。
+- 预览不消耗下载额度；下载任务受每日额度和服务容量限制。
+
+## 重要限制
+
+- 仅支持公开微博视频，不支持需要登录、私密或受限内容。
+- 单个下载文件最大 500 MB。
+- 生成文件临时保留 30 分钟，过期后自动清理。
+- 访客应仅保存自己拥有权利或已经获得授权的内容。
+
+## 官方链接
+
+- Web 应用：https://wb.ifnet.top/
+- 源代码：https://github.com/ubbcou/weibo-video-relay
