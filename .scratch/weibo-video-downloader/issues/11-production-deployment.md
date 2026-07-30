@@ -4,7 +4,7 @@
 
 **Blocked by:** 03 — 保护解析接口并缓存解析结果；05 — 完成任务交互、重试、取消与刷新恢复；06 — 执行下载任务与全局使用额度；07 — 限制单个下载任务的资源消耗；08 — 复用文件并管理 30 分钟生命周期；09 — 处理磁盘压力与服务降级；10 — 完成运行恢复与可观测性
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 - [x] `wb.ifnet.top` 在 Cloudflare 中使用 DNS-only IPv4 A 记录解析到 `101.35.246.254`，视频流量不经过 Cloudflare CDN。
 - [x] HTTPS 证书可自动签发和续期，HTTP 请求重定向到 HTTPS。
@@ -15,7 +15,7 @@
 - [x] 生产密钥、Token 签名密钥和环境变量不进入 Git 仓库，并有可操作的生成、轮换和备份说明。
 - [x] GitHub CI 在提交和合并请求上执行格式检查、类型检查、构建、自动化测试和 Docker 配置校验。
 - [x] 部署文档包含首次部署、版本升级、数据库无关的状态备份、回滚、日志查看和健康检查命令。
-- [ ] 从公网验证内部端口不可达、错误 Host 被拒绝、HTTPS 正常、授权下载支持 Range，且健康检查与页面状态一致。
+- [x] 从公网验证内部端口不可达、错误 Host 被拒绝、HTTPS 正常、授权下载支持 Range，且健康检查与页面状态一致。
 
 ## Comments
 
@@ -48,3 +48,7 @@
   成功，并完成 Nginx 配置检查。真实生产任务下载 80,965,823 字节 MP4 成功，
   `Range: bytes=0-0` 返回 206、`Content-Range: bytes 0-0/80965823` 和 1 字节响应；外层 Nginx
   尚未显式返回 `Accept-Ranges: bytes`，本变更补齐配置，待管理员应用后完成最后一项公网验收。
+- 2026-07-30：管理员已将 `Accept-Ranges: bytes` 配置应用到生产宿主机 Nginx。公网复验中
+  `/api/health/ready` 返回 ready；当前公开视频完成真实下载后，请求 `Range: bytes=0-0` 返回
+  HTTP 206、`Accept-Ranges: bytes`、`Content-Range: bytes 0-0/80965823` 和 1 字节正文。Issue 11
+  的生产部署与安全验收全部完成，转交维护者最终确认。
