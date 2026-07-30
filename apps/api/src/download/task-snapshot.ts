@@ -16,6 +16,7 @@ import {
   hasExpiredMarker,
   type DownloadQueue,
 } from './file-lifecycle.js';
+import { readExpiredTask } from './expired-task-store.js';
 import type { ReusedTaskRecord } from './reused-task-store.js';
 
 export async function resolveReusedArtifact(
@@ -42,8 +43,9 @@ export async function createReusedTaskSnapshot(input: {
       taskId: input.task.taskId,
     });
   }
+  let snapshot: DownloadTaskResponse;
   if (input.task.artifact) {
-    return createArtifactSnapshot({
+    snapshot = createArtifactSnapshot({
       artifact: input.task.artifact,
       available:
         !(await hasExpiredMarker(input.redis, input.task.sourceTaskId)) &&
@@ -51,23 +53,34 @@ export async function createReusedTaskSnapshot(input: {
       now: input.now,
       taskId: input.task.taskId,
     });
+  } else {
+    const source = await input.queue.getJob(input.task.sourceTaskId);
+    if (!source) {
+      const expiredSource = await readExpiredTask(input.redis, input.task.sourceTaskId);
+      snapshot = expiredSource
+        ? createExpiredSnapshot({
+            expiresAt: expiredSource.expiresAt,
+            taskId: input.task.taskId,
+          })
+        : createMissingSourceSnapshot(input.task, input.now);
+    } else {
+      const state = await source.getState();
+      snapshot = await createJobSnapshot({
+        cancellation: false,
+        canCancelOverride: true,
+        downloadsDirectory: input.downloadsDirectory,
+        job: source,
+        now: input.now,
+        queue: input.queue,
+        queueTaskId: input.task.sourceTaskId,
+        redis: input.redis,
+        state,
+        taskId: input.task.taskId,
+      });
+    }
   }
 
-  const source = await input.queue.getJob(input.task.sourceTaskId);
-  if (!source) return createMissingSourceSnapshot(input.task, input.now);
-  const state = await source.getState();
-  return createJobSnapshot({
-    cancellation: false,
-    canCancelOverride: true,
-    downloadsDirectory: input.downloadsDirectory,
-    job: source,
-    now: input.now,
-    queue: input.queue,
-    queueTaskId: input.task.sourceTaskId,
-    redis: input.redis,
-    state,
-    taskId: input.task.taskId,
-  });
+  return snapshot;
 }
 
 export async function createJobSnapshot(input: {
@@ -171,6 +184,21 @@ export function createCancelledSnapshot(input: {
     error: { code: 'TASK_CANCELLED', message: '任务已取消。' },
     maxAttempts: input.maxAttempts,
     status: 'cancelled',
+    taskId: input.taskId,
+  };
+}
+
+export function createExpiredSnapshot(input: {
+  expiresAt: number;
+  taskId: string;
+}): DownloadTaskResponse {
+  return {
+    attempt: 1,
+    canCancel: false,
+    expiresAt: new Date(input.expiresAt).toISOString(),
+    expiresInSeconds: 0,
+    maxAttempts: DOWNLOAD_MAX_ATTEMPTS,
+    status: 'expired',
     taskId: input.taskId,
   };
 }

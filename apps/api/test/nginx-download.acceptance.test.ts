@@ -8,11 +8,14 @@ import { promisify } from 'node:util';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { createdTaskFromResponse, type CreatedTask } from './support/download-tasks.js';
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
+import { expectNginxSecurityHeaders } from './support/nginx-security-headers.js';
 
 const execFileAsync = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL('../../../', import.meta.url));
+const securityHeadersPath = join(repositoryRoot, 'infra/nginx/security-headers.conf');
 const harnesses: HttpHarness[] = [];
 const containers: string[] = [];
 const temporaryDirectories: string[] = [];
@@ -47,7 +50,10 @@ describe('Nginx protected file delivery', () => {
     const address = await harness.app.listen({ host: '0.0.0.0', port: 0 });
     const apiPort = new URL(address).port;
     const nginx = await startNginx(apiPort, harness.downloadsDirectory);
-    containers.push(nginx.containerName);
+
+    const homepage = await fetch(`${nginx.origin}/`);
+    expect(homepage.status).toBe(200);
+    expectNginxSecurityHeaders(homepage.headers);
 
     const previewResponse = await fetch(`${nginx.origin}/api/previews`, {
       body: JSON.stringify({ url: 'https://weibo.com/tv/show/1034:5054085358092320' }),
@@ -64,14 +70,23 @@ describe('Nginx protected file delivery', () => {
       signal: AbortSignal.timeout(5_000),
     });
     expect(createResponse.status).toBe(201);
-    const task = (await createResponse.json()) as { taskId: string; taskToken: string };
+    const taskBody = (await createResponse.json()) as { taskId: string };
+    const creationCookie = createResponse.headers.get('set-cookie')?.split(';', 1)[0];
+    if (!creationCookie) throw new Error('Task creation did not set its authorization cookie');
+    const task: CreatedTask = {
+      cookie: creationCookie,
+      taskId: taskBody.taskId,
+      taskToken: creationCookie.slice(creationCookie.indexOf('=') + 1),
+    };
     const taskCookie = await waitForCompletion(nginx.origin, task);
 
     const direct = await fetch(`${nginx.origin}/protected-downloads/${task.taskId}/video.mp4`);
     expect(direct.status).toBe(404);
+    expectNginxSecurityHeaders(direct.headers);
 
     const unauthorized = await fetch(`${nginx.origin}/api/tasks/${task.taskId}/download`);
     expect(unauthorized.status).toBe(401);
+    expectNginxSecurityHeaders(unauthorized.headers);
 
     const ranged = await fetch(`${nginx.origin}/api/tasks/${task.taskId}/download`, {
       headers: {
@@ -86,6 +101,7 @@ describe('Nginx protected file delivery', () => {
     expect(ranged.headers.get('content-disposition')).toContain(
       "filename*=UTF-8''%E6%B5%8B%E8%AF%95%E8%A7%86%E9%A2%91.mp4",
     );
+    expectNginxSecurityHeaders(ranged.headers);
     expect(await ranged.text()).toBe('fake');
 
     const wrongIpTaskResponse = await harness.app.inject({
@@ -95,10 +111,10 @@ describe('Nginx protected file delivery', () => {
       url: '/api/tasks',
     });
     expect(wrongIpTaskResponse.statusCode).toBe(201);
-    const wrongIpTask = wrongIpTaskResponse.json() as { taskId: string; taskToken: string };
+    const wrongIpTask = createdTaskFromResponse(wrongIpTaskResponse);
     await waitForInjectedCompletion(harness, wrongIpTask, '203.0.113.250');
     const wrongIp = await fetch(`${nginx.origin}/api/tasks/${wrongIpTask.taskId}/download`, {
-      headers: { authorization: `Bearer ${wrongIpTask.taskToken}` },
+      headers: { cookie: wrongIpTask.cookie! },
     });
     expect(wrongIp.status).toBe(401);
 
@@ -123,10 +139,10 @@ async function startNginx(
     sourceConfig.replace('http://api:3000', `http://host.docker.internal:${apiPort}`),
   );
   const containerName = `ifnet-nginx-${randomUUID()}`;
+  containers.push(containerName);
   await execFileAsync('docker', [
     'run',
     '--detach',
-    '--rm',
     '--name',
     containerName,
     '--add-host',
@@ -136,35 +152,59 @@ async function startNginx(
     '--volume',
     `${configPath}:/etc/nginx/conf.d/default.conf:ro`,
     '--volume',
+    `${securityHeadersPath}:/etc/nginx/ifnet-security-headers.conf:ro`,
+    '--volume',
     `${downloadsDirectory}:/data/downloads:ro`,
     'nginx:1.29-alpine',
   ]);
-  const { stdout } = await execFileAsync('docker', ['port', containerName, '80/tcp']);
-  const match = stdout.trim().match(/127\.0\.0\.1:(\d+)/);
-  if (!match?.[1]) throw new Error('Docker did not publish the Nginx test port');
-  const origin = `http://127.0.0.1:${match[1]}`;
+  const publishedPort = await waitForPublishedPort(containerName, '80/tcp');
+  const origin = `http://127.0.0.1:${publishedPort}`;
   for (let attempt = 0; attempt < 100; attempt += 1) {
     try {
       if ((await fetch(`${origin}/healthz`)).ok) return { containerName, origin };
     } catch {
       // Nginx is still starting.
     }
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error('Timed out waiting for Nginx');
+  const [{ stdout: state }, { stderr: logs }] = await Promise.all([
+    execFileAsync('docker', ['inspect', '--format', '{{json .State}}', containerName]),
+    execFileAsync('docker', ['logs', containerName]),
+  ]);
+  throw new Error(`Timed out waiting for Nginx\n${state.trim()}\n${logs.trim()}`);
 }
 
-async function waitForCompletion(
-  origin: string,
-  task: { taskId: string; taskToken: string },
-): Promise<string> {
+async function waitForPublishedPort(containerName: string, containerPort: string): Promise<string> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      const { stdout } = await execFileAsync('docker', ['port', containerName, containerPort]);
+      const match = stdout.trim().match(/127\.0\.0\.1:(\d+)/);
+      if (match?.[1]) return match[1];
+    } catch {
+      // Docker is still publishing the port.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  const [{ stdout: state }, { stderr: logs }] = await Promise.all([
+    execFileAsync('docker', ['inspect', '--format', '{{json .State}}', containerName]),
+    execFileAsync('docker', ['logs', containerName]),
+  ]);
+  throw new Error(
+    `Docker did not publish the Nginx test port ${containerPort}\n${state.trim()}\n${logs.trim()}`,
+  );
+}
+
+async function waitForCompletion(origin: string, task: CreatedTask): Promise<string> {
   const cookie = await pollUntilCompleted(async () => {
     const response = await fetch(`${origin}/api/tasks/${task.taskId}`, {
-      headers: { authorization: `Bearer ${task.taskToken}` },
+      headers: { cookie: task.cookie! },
     });
     const body = (await response.json()) as { status?: string };
     if (response.ok && body.status === 'completed') {
-      return { completed: true, value: response.headers.get('set-cookie')?.split(';', 1)[0] };
+      return {
+        completed: true,
+        value: response.headers.get('set-cookie')?.split(';', 1)[0] ?? task.cookie,
+      };
     }
     return { completed: false };
   });
@@ -174,12 +214,12 @@ async function waitForCompletion(
 
 async function waitForInjectedCompletion(
   harness: HttpHarness,
-  task: { taskId: string; taskToken: string },
+  task: CreatedTask,
   remoteAddress: string,
 ): Promise<void> {
   await pollUntilCompleted(async () => {
     const response = await harness.app.inject({
-      headers: { authorization: `Bearer ${task.taskToken}` },
+      headers: { cookie: task.cookie },
       method: 'GET',
       remoteAddress,
       url: `/api/tasks/${task.taskId}`,

@@ -13,7 +13,11 @@ import type { StoragePressureSnapshot } from '@ifnet/download-accounting/storage
 
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
-import { waitForStatus, type CreatedTask } from './support/download-tasks.js';
+import {
+  createdTaskFromResponse,
+  waitForStatus,
+  type CreatedTask,
+} from './support/download-tasks.js';
 import { createSuccessfulVideoInspection } from './support/video-inspection.js';
 
 const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
@@ -54,7 +58,7 @@ describe('disk pressure degradation', () => {
     pressure = snapshot('normal', 79, 0);
     const recovered = await createTask(harness, previewToken, clientIp);
     expect(recovered.statusCode).toBe(201);
-    await waitForStatus(harness, recovered.json() as CreatedTask, clientIp, 'completed');
+    await waitForStatus(harness, createdTaskFromResponse(recovered), clientIp, 'completed');
   });
 
   it('uses one atomic capacity view across concurrent API instances', async () => {
@@ -128,7 +132,7 @@ describe('disk pressure degradation', () => {
     const clientIp = '203.0.113.94';
     const previewToken = await createPreviewToken(harness, clientIp);
     const taskResponse = await createTask(harness, previewToken, clientIp);
-    const task = taskResponse.json() as CreatedTask;
+    const task = createdTaskFromResponse(taskResponse);
     const completed = await waitForStatus(harness, task, clientIp, 'completed');
     const taskDirectory = join(harness.downloadsDirectory, task.taskId);
     await expect(access(taskDirectory)).resolves.toBeUndefined();

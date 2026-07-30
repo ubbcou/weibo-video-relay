@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 
-import type {
-  ApiErrorResponse,
-  CreateDownloadTaskResponse,
-  DownloadApiErrorResponse,
-  DownloadQuota,
-  DownloadTaskResponse,
-  PreviewErrorCode,
-  PreviewQuota,
-  PreviewSuccessResponse,
+import {
+  millisecondsUntilNextShanghaiDay,
+  type ApiErrorResponse,
+  type CreateDownloadTaskResponse,
+  type DownloadApiErrorResponse,
+  type DownloadQuota,
+  type DownloadTaskResponse,
+  type PreviewErrorCode,
+  type PreviewQuota,
+  type PreviewSuccessResponse,
 } from '@ifnet/contracts';
 import { Alert, Button, ConfigProvider, Input, Progress, Spin } from 'antd';
 
@@ -30,7 +31,8 @@ type PreviewState =
 interface StoredTask {
   createdAt: number;
   taskId: string;
-  taskToken: string;
+  /** Migration-only credential written by versions before task cookies were introduced. */
+  taskToken?: string;
   title: string;
   videoId: string;
 }
@@ -103,6 +105,12 @@ export function App() {
     );
   }
 
+  function forgetLegacyTaskToken(taskId: string) {
+    setStoredTasks((current) =>
+      current.map((task) => (task.taskId === taskId ? withoutTaskToken(task) : task)),
+    );
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (url.trim() === '' || state.status === 'loading') return;
@@ -161,7 +169,6 @@ export function App() {
       const record: StoredTask = {
         createdAt: Date.now(),
         taskId: result.taskId,
-        taskToken: result.taskToken,
         title: preview.title,
         videoId: preview.videoId,
       };
@@ -277,6 +284,7 @@ export function App() {
                   <h3>{record.title}</h3>
                   <TrackedTask
                     onForget={() => forgetTask(record.taskId)}
+                    onLegacyTokenMigrated={() => forgetLegacyTaskToken(record.taskId)}
                     onQuotaChange={refreshDownloadQuota}
                     record={record}
                   />
@@ -483,6 +491,7 @@ function TaskAction({
   return (
     <TrackedTask
       onForget={() => onForgetTask(taskState.record.taskId)}
+      onLegacyTokenMigrated={() => undefined}
       onQuotaChange={onQuotaChange}
       record={taskState.record}
     />
@@ -512,10 +521,12 @@ function formatDownloadErrorMessage(result: DownloadApiErrorResponse): string {
 
 function TrackedTask({
   onForget,
+  onLegacyTokenMigrated,
   onQuotaChange,
   record,
 }: {
   onForget: () => void;
+  onLegacyTokenMigrated: () => void;
   onQuotaChange: () => Promise<void>;
   record: StoredTask;
 }) {
@@ -543,7 +554,7 @@ function TrackedTask({
     const timer = window.setTimeout(async () => {
       try {
         const response = await fetch(`/api/tasks/${record.taskId}`, {
-          headers: { authorization: `Bearer ${record.taskToken}` },
+          headers: taskAuthorizationHeaders(record.taskToken),
           signal: abortController.signal,
         });
         const result = (await response.json()) as DownloadTaskResponse | DownloadApiErrorResponse;
@@ -552,6 +563,7 @@ function TrackedTask({
           return;
         }
         if (!response.ok || !('status' in result)) throw new Error('Task poll failed');
+        if (record.taskToken) onLegacyTokenMigrated();
         if (result.status === 'expired') {
           onForget();
           return;
@@ -568,7 +580,7 @@ function TrackedTask({
       window.clearTimeout(timer);
       abortController.abort();
     };
-  }, [consecutiveFailures, isVisible, onForget, record, task, terminal]);
+  }, [consecutiveFailures, isVisible, onForget, onLegacyTokenMigrated, record, task, terminal]);
 
   useEffect(() => {
     if (task?.status !== 'completed') return;
@@ -591,7 +603,7 @@ function TrackedTask({
     setActionError(undefined);
     try {
       const response = await fetch(`/api/tasks/${record.taskId}`, {
-        headers: { authorization: `Bearer ${record.taskToken}` },
+        headers: taskAuthorizationHeaders(record.taskToken),
         method: 'DELETE',
       });
       const result = (await response.json()) as DownloadTaskResponse | DownloadApiErrorResponse;
@@ -788,24 +800,12 @@ function tasksFromDay(tasks: StoredTask[], day: string): StoredTask[] {
     .map(({ createdAt, taskId, taskToken, title, videoId }) => ({
       createdAt,
       taskId,
-      taskToken,
+      ...(taskToken ? { taskToken } : {}),
       title,
       videoId,
     }))
     .sort((left, right) => right.createdAt - left.createdAt)
     .slice(0, MAX_LOCAL_TASKS);
-}
-
-function millisecondsUntilNextShanghaiDay(now: number): number {
-  const shanghaiOffsetMs = 8 * 60 * 60 * 1_000;
-  const shanghaiDate = new Date(now + shanghaiOffsetMs);
-  const nextDay =
-    Date.UTC(
-      shanghaiDate.getUTCFullYear(),
-      shanghaiDate.getUTCMonth(),
-      shanghaiDate.getUTCDate() + 1,
-    ) - shanghaiOffsetMs;
-  return Math.max(1, nextDay - now);
 }
 
 function isStoredTask(value: unknown): value is StoredTask {
@@ -814,10 +814,20 @@ function isStoredTask(value: unknown): value is StoredTask {
   return (
     typeof record.createdAt === 'number' &&
     typeof record.taskId === 'string' &&
-    typeof record.taskToken === 'string' &&
+    (record.taskToken === undefined ||
+      (typeof record.taskToken === 'string' && /^[A-Za-z0-9_-]+$/.test(record.taskToken))) &&
     typeof record.title === 'string' &&
     typeof record.videoId === 'string'
   );
+}
+
+function taskAuthorizationHeaders(taskToken: string | undefined): HeadersInit | undefined {
+  return taskToken ? { authorization: `Bearer ${taskToken}` } : undefined;
+}
+
+function withoutTaskToken(task: StoredTask): StoredTask {
+  const { taskToken: _taskToken, ...safeTask } = task;
+  return safeTask;
 }
 
 function rememberTask(tasks: StoredTask[], task: StoredTask): StoredTask[] {

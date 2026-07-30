@@ -8,7 +8,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
-import { waitForStatus, type CreatedTask } from './support/download-tasks.js';
+import {
+  createdTaskFromResponse,
+  waitForStatus,
+  type CreatedTask,
+} from './support/download-tasks.js';
 import { createSuccessfulVideoInspection } from './support/video-inspection.js';
 
 const MAX_FILE_BYTES = 500 * 1024 * 1024;
@@ -257,7 +261,7 @@ async function createTaskFromPreview(
     url: '/api/tasks',
   });
   expect(created.statusCode).toBe(201);
-  return created.json() as CreatedTask;
+  return createdTaskFromResponse(created);
 }
 
 async function waitForFile(path: string): Promise<string> {

@@ -29,6 +29,7 @@ describe('download file lifecycle', () => {
       getActive: vi.fn().mockResolvedValue([]),
       getCompleted: vi.fn().mockResolvedValue([]),
       getDelayed: vi.fn().mockResolvedValue([]),
+      getFailed: vi.fn().mockResolvedValue([]),
       getJob: vi.fn().mockResolvedValue({ getState: vi.fn().mockResolvedValue('active') }),
       getWaiting: vi.fn().mockResolvedValue([]),
     } as unknown as DownloadQueue;

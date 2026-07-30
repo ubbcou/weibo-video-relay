@@ -11,8 +11,10 @@ import { createRedisDownloadAccountingStore } from '@ifnet/download-accounting';
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
 import {
+  createdTaskFromResponse,
   waitForStatus as waitForTaskStatusResponse,
   waitForTask,
+  type CreatedTask,
 } from './support/download-tasks.js';
 import { createSuccessfulVideoInspection } from './support/video-inspection.js';
 
@@ -52,7 +54,7 @@ describe('download usage quotas', () => {
         dailyRemaining: 4 - index,
         minuteRemaining: 4 - index,
       });
-      await waitForTerminalTask(harness, created.json(), clientIp);
+      await waitForTerminalTask(harness, createdTaskFromResponse(created), clientIp);
     }
 
     const minuteLimited = await createTask(harness, previewToken, clientIp);
@@ -78,6 +80,61 @@ describe('download usage quotas', () => {
       },
       quota: { dailyRemaining: 0, minuteRemaining: 5 },
     });
+  });
+
+  it('applies privileged download limits without changing ordinary IP limits', async () => {
+    const now = Date.now();
+    const privilegedIp = '203.0.113.80';
+    const harness = await createQuotaHarness(() => now);
+    harnesses.push(harness);
+    const redis = new Redis(harness.redisUrl, { maxRetriesPerRequest: 1 });
+    const accounting = createRedisDownloadAccountingStore(redis, 'privileged-quota-test', {
+      resolveRateLimits: (clientIp) =>
+        clientIp === privilegedIp ? { dailyLimit: 7, minuteLimit: 7 } : undefined,
+    });
+
+    try {
+      expect(await accounting.getQuota(privilegedIp, now)).toMatchObject({
+        dailyRemaining: 7,
+        minuteRemaining: 7,
+      });
+      expect(await accounting.getQuota('203.0.113.81', now)).toMatchObject({
+        dailyRemaining: 5,
+        minuteRemaining: 5,
+      });
+
+      for (let attempt = 0; attempt < 7; attempt += 1) {
+        const taskId = randomUUID();
+        const admission = await accounting.admit({
+          cacheKey: `privileged-video-${attempt}:mp4-1080p`,
+          clientIp: privilegedIp,
+          estimatedBytes: 120 * 1024 ** 2,
+          now,
+          pendingExpiresAt: now + 30_000,
+          taskId,
+        });
+        expect(admission.allowed).toBe(true);
+        await accounting.commitAdmission(taskId);
+        await accounting.settleFailed(taskId);
+      }
+
+      expect(await accounting.getQuota(privilegedIp, now)).toMatchObject({
+        dailyRemaining: 0,
+        minuteRemaining: 0,
+      });
+      expect(
+        await accounting.admit({
+          cacheKey: 'privileged-video-limited:mp4-1080p',
+          clientIp: privilegedIp,
+          estimatedBytes: 120 * 1024 ** 2,
+          now,
+          pendingExpiresAt: now + 30_000,
+          taskId: randomUUID(),
+        }),
+      ).toMatchObject({ allowed: false, limit: 'minute' });
+    } finally {
+      redis.disconnect();
+    }
   });
 
   it('reconciles an expired admission left behind before BullMQ enqueue', async () => {
@@ -175,7 +232,12 @@ describe('download usage quotas', () => {
 
     const active = await createTask(harness, previewToken, '203.0.113.61');
     expect(active.statusCode).toBe(201);
-    await waitForTaskStatus(harness, active.json(), '203.0.113.61', 'downloading');
+    await waitForTaskStatus(
+      harness,
+      createdTaskFromResponse(active),
+      '203.0.113.61',
+      'downloading',
+    );
 
     for (const videoId of ['queued-one', 'queued-two']) {
       const queuedPreview = await createPreviewToken(
@@ -239,17 +301,13 @@ describe('download usage quotas', () => {
     const previewToken = await createPreviewToken(harness, firstIp);
     const created = await createTask(harness, previewToken, firstIp);
     expect(created.statusCode).toBe(201);
-    await waitForTaskStatus(harness, created.json(), firstIp, 'downloading');
+    const createdTask = createdTaskFromResponse(created);
+    await waitForTaskStatus(harness, createdTask, firstIp, 'downloading');
 
     const reserved = await getQuota(harness, firstIp);
     expect(reserved.globalBytesRemaining).toBe(10 * 1024 ** 3 - 120 * 1024 ** 2);
 
-    const completed = await waitForTaskStatusResponse(
-      harness,
-      created.json(),
-      firstIp,
-      'completed',
-    );
+    const completed = await waitForTaskStatusResponse(harness, createdTask, firstIp, 'completed');
     const actualFileSize = completed.json().fileSize as number;
     const corrected = await getQuota(harness, firstIp);
     expect(corrected.globalBytesRemaining).toBe(10 * 1024 ** 3 - actualFileSize);
@@ -257,25 +315,27 @@ describe('download usage quotas', () => {
     const secondIp = '203.0.113.63';
     const reused = await createTask(harness, previewToken, secondIp);
     expect(reused.statusCode).toBe(201);
+    const reusedTask = createdTaskFromResponse(reused);
     expect(reused.json()).toMatchObject({
       quota: { dailyRemaining: 4 },
-      taskId: expect.not.stringMatching(created.json().taskId as string),
-      taskToken: expect.not.stringMatching(created.json().taskToken as string),
+      taskId: expect.not.stringMatching(createdTask.taskId),
     });
-    await waitForTaskStatus(harness, reused.json(), secondIp, 'completed');
+    expect(reused.json()).not.toHaveProperty('taskToken');
+    expect(reusedTask.taskToken).not.toBe(createdTask.taskToken);
+    await waitForTaskStatus(harness, reusedTask, secondIp, 'completed');
     expect((await getQuota(harness, secondIp)).globalBytesRemaining).toBe(
       10 * 1024 ** 3 - actualFileSize,
     );
 
     const reusedDownload = await harness.app.inject({
-      headers: { authorization: `Bearer ${reused.json().taskToken as string}` },
+      headers: { cookie: reusedTask.cookie },
       method: 'GET',
       remoteAddress: secondIp,
-      url: `/api/tasks/${reused.json().taskId as string}/download`,
+      url: `/api/tasks/${reusedTask.taskId}/download`,
     });
     expect(reusedDownload.statusCode).toBe(200);
     expect(reusedDownload.headers['x-accel-redirect']).toBe(
-      `/protected-downloads/${created.json().taskId as string}/video.mp4`,
+      `/protected-downloads/${createdTask.taskId}/video.mp4`,
     );
   });
 
@@ -293,7 +353,7 @@ describe('download usage quotas', () => {
     const failedIp = '203.0.113.64';
     const failedPreview = await createPreviewToken(failedHarness, failedIp);
     const failedTask = await createTask(failedHarness, failedPreview, failedIp);
-    await waitForTaskStatus(failedHarness, failedTask.json(), failedIp, 'failed');
+    await waitForTaskStatus(failedHarness, createdTaskFromResponse(failedTask), failedIp, 'failed');
     expect(await getQuota(failedHarness, failedIp)).toMatchObject({
       dailyRemaining: 4,
       globalBytesRemaining: 10 * 1024 ** 3,
@@ -319,7 +379,12 @@ describe('download usage quotas', () => {
     const queuedIp = '203.0.113.66';
     const previewToken = await createPreviewToken(cancelledHarness, activeIp);
     const active = await createTask(cancelledHarness, previewToken, activeIp);
-    await waitForTaskStatus(cancelledHarness, active.json(), activeIp, 'downloading');
+    await waitForTaskStatus(
+      cancelledHarness,
+      createdTaskFromResponse(active),
+      activeIp,
+      'downloading',
+    );
     const queuedPreview = await createPreviewToken(
       cancelledHarness,
       queuedIp,
@@ -330,12 +395,16 @@ describe('download usage quotas', () => {
       10 * 1024 ** 3 - 240 * 1024 ** 2,
     );
 
-    expect((await cancelTask(cancelledHarness, queued.json(), queuedIp)).statusCode).toBe(200);
+    expect(
+      (await cancelTask(cancelledHarness, createdTaskFromResponse(queued), queuedIp)).statusCode,
+    ).toBe(200);
     expect(await getQuota(cancelledHarness, queuedIp)).toMatchObject({
       dailyRemaining: 4,
       globalBytesRemaining: 10 * 1024 ** 3 - 120 * 1024 ** 2,
     });
-    expect((await cancelTask(cancelledHarness, active.json(), activeIp)).statusCode).toBe(200);
+    expect(
+      (await cancelTask(cancelledHarness, createdTaskFromResponse(active), activeIp)).statusCode,
+    ).toBe(200);
     expect(await getQuota(cancelledHarness, activeIp)).toMatchObject({
       dailyRemaining: 4,
       globalBytesRemaining: 10 * 1024 ** 3,
@@ -359,12 +428,13 @@ describe('download usage quotas', () => {
     harnesses.push(harness);
     const previewToken = await createPreviewToken(harness, clientIp);
     const created = await createTask(harness, previewToken, clientIp);
-    await waitForTaskStatus(harness, created.json(), clientIp, 'downloading');
+    const createdTask = createdTaskFromResponse(created);
+    await waitForTaskStatus(harness, createdTask, clientIp, 'downloading');
 
     await harness.crashWorker();
     await harness.restartWorker();
 
-    const failed = await waitForTaskStatusResponse(harness, created.json(), clientIp, 'failed');
+    const failed = await waitForTaskStatusResponse(harness, createdTask, clientIp, 'failed');
     expect(failed.json()).toMatchObject({
       error: {
         code: 'DOWNLOAD_SERVER_ERROR',
@@ -400,7 +470,7 @@ describe('download usage quotas', () => {
       );
       const response = await createTask(harness, previewToken, clientIp);
       expect(response.statusCode).toBe(201);
-      tasks.push(response.json() as { taskId: string; taskToken: string });
+      tasks.push(createdTaskFromResponse(response));
       if (index === 0) {
         await waitForTaskStatus(harness, tasks[0]!, '192.0.2.1', 'downloading');
       }
@@ -470,9 +540,10 @@ describe('download usage quotas', () => {
     const firstIp = '203.0.113.67';
     const firstPreview = await createPreviewToken(harness, firstIp);
     const first = await createTask(harness, firstPreview, firstIp);
+    const firstTask = createdTaskFromResponse(first);
     const firstCompleted = await waitForTaskStatusResponse(
       harness,
-      first.json(),
+      firstTask,
       firstIp,
       'completed',
     );
@@ -484,7 +555,7 @@ describe('download usage quotas', () => {
       'https://weibo.com/tv/show/1034:second',
     );
     const blocker = await createTask(harness, blockerPreview, blockerIp);
-    await waitForTaskStatus(harness, blocker.json(), blockerIp, 'downloading');
+    await waitForTaskStatus(harness, createdTaskFromResponse(blocker), blockerIp, 'downloading');
 
     const redis = new Redis(harness.redisUrl, { maxRetriesPerRequest: 1 });
     try {
@@ -497,7 +568,7 @@ describe('download usage quotas', () => {
           expiresAt: now + 100,
           fileName: '测试视频.mp4',
           fileSize: firstCompleted.json().fileSize,
-          storageTaskId: first.json().taskId,
+          storageTaskId: firstTask.taskId,
         }),
         'PX',
         5_000,
@@ -506,7 +577,12 @@ describe('download usage quotas', () => {
       const reused = await createTask(harness, firstPreview, reusedIp);
       expect(reused.statusCode).toBe(201);
       now += 100;
-      const expired = await waitForTaskStatusResponse(harness, reused.json(), reusedIp, 'expired');
+      const expired = await waitForTaskStatusResponse(
+        harness,
+        createdTaskFromResponse(reused),
+        reusedIp,
+        'expired',
+      );
       expect(expired.json()).toMatchObject({ expiresInSeconds: 0, status: 'expired' });
       expect((await getQuota(harness, reusedIp)).dailyRemaining).toBe(4);
     } finally {
@@ -524,7 +600,7 @@ describe('download usage quotas', () => {
       const previewToken = await createPreviewToken(harness, clientIp);
       const task = await createTask(harness, previewToken, clientIp);
       expect(task.statusCode).toBe(201);
-      await waitForTaskStatus(harness, task.json(), clientIp, 'failed');
+      await waitForTaskStatus(harness, createdTaskFromResponse(task), clientIp, 'failed');
       expect(await getQuota(harness, clientIp)).toMatchObject({
         dailyRemaining: 4,
         globalBytesRemaining: 10 * 1024 ** 3,
@@ -589,13 +665,9 @@ function createTask(harness: HttpHarness, previewToken: string, remoteAddress: s
   });
 }
 
-function cancelTask(
-  harness: HttpHarness,
-  task: { taskId: string; taskToken: string },
-  remoteAddress: string,
-) {
+function cancelTask(harness: HttpHarness, task: CreatedTask, remoteAddress: string) {
   return harness.app.inject({
-    headers: { authorization: `Bearer ${task.taskToken}` },
+    headers: task.cookie ? { cookie: task.cookie } : { authorization: `Bearer ${task.taskToken}` },
     method: 'DELETE',
     remoteAddress,
     url: `/api/tasks/${task.taskId}`,
@@ -621,7 +693,7 @@ async function getQuota(harness: HttpHarness, remoteAddress: string) {
 
 async function waitForTerminalTask(
   harness: HttpHarness,
-  task: { taskId: string; taskToken: string },
+  task: CreatedTask,
   remoteAddress: string,
 ): Promise<void> {
   await waitForTask(harness, task, remoteAddress, 'to reach a terminal state', (response) =>
@@ -631,7 +703,7 @@ async function waitForTerminalTask(
 
 async function waitForTaskStatus(
   harness: HttpHarness,
-  task: { taskId: string; taskToken: string },
+  task: CreatedTask,
   remoteAddress: string,
   status: string,
 ): Promise<void> {

@@ -4,14 +4,16 @@ import { resolve } from 'node:path';
 import { Queue, type Job } from 'bullmq';
 import type { Redis } from 'ioredis';
 
-import {
-  DOWNLOAD_EXPIRED_KEY_PREFIX,
-  type DownloadJobData,
-  type DownloadJobResult,
-} from '@ifnet/contracts';
+import { type DownloadJobData, type DownloadJobResult } from '@ifnet/contracts';
 import type { DownloadAccountingStore, ReusableArtifact } from '@ifnet/download-accounting';
 
-import { DOWNLOAD_TASK_RECORD_TTL_SECONDS } from './reused-task-store.js';
+import {
+  DOWNLOAD_TASK_RECORD_TTL_SECONDS,
+  expiredTaskKey,
+  saveExpiredTask,
+  type ExpiredTaskRecord,
+} from './expired-task-store.js';
+import { createTaskAuthorizationHash } from './task-authorization.js';
 
 export type DownloadQueue = Queue<DownloadJobData, DownloadJobResult, 'download'>;
 type DownloadJob = Job<DownloadJobData, DownloadJobResult, 'download'>;
@@ -40,7 +42,7 @@ export async function artifactFileExists(
 }
 
 export async function hasExpiredMarker(redis: Redis, taskId: string): Promise<boolean> {
-  return (await redis.exists(expiredKey(taskId))) === 1;
+  return (await redis.exists(expiredTaskKey(taskId))) === 1;
 }
 
 export async function reconcileDownloadFiles(input: {
@@ -52,11 +54,12 @@ export async function reconcileDownloadFiles(input: {
   redis: Redis;
 }): Promise<void> {
   await mkdir(input.downloadsDirectory, { recursive: true });
-  const [active, waiting, delayed, completed] = await Promise.all([
+  const [active, waiting, delayed, completed, failed] = await Promise.all([
     input.queue.getActive(0, -1),
     input.queue.getWaiting(0, -1),
     input.queue.getDelayed(0, -1),
     input.queue.getCompleted(0, -1),
+    input.queue.getFailed(0, -1),
   ]);
   const retainedDirectories = new Set(
     [...active, ...waiting, ...delayed].map((job) => job.data.taskId),
@@ -70,6 +73,14 @@ export async function reconcileDownloadFiles(input: {
       retainedDirectories.add(artifact.storageTaskId);
     } else {
       await expireArtifact(input, job, artifact);
+    }
+  }
+
+  const terminalCutoff = input.now - DOWNLOAD_TASK_RECORD_TTL_SECONDS * 1_000;
+  for (const job of failed) {
+    if (job.finishedOn !== undefined && job.finishedOn <= terminalCutoff) {
+      await job.remove();
+      input.onEvent?.('task.terminal_removed', { taskId: job.data.taskId });
     }
   }
 
@@ -107,22 +118,18 @@ async function expireArtifact(
   job: DownloadJob,
   artifact: ReusableArtifact,
 ): Promise<void> {
+  const expiredTask: ExpiredTaskRecord = {
+    authorizationHash: createTaskAuthorizationHash(job.data.clientIp, job.data.tokenHash),
+    expiresAt: artifact.expiresAt,
+  };
   await Promise.all([
-    input.redis.set(
-      expiredKey(job.data.taskId),
-      String(artifact.expiresAt),
-      'EX',
-      DOWNLOAD_TASK_RECORD_TTL_SECONDS,
-    ),
+    saveExpiredTask(input.redis, job.data.taskId, expiredTask),
     input.accounting.invalidateArtifact(
       `${job.data.preview.videoId}:${job.data.preview.formatId}`,
       artifact.storageTaskId,
     ),
     input.accounting.releaseStorage(artifact.storageTaskId),
   ]);
+  await job.remove();
   input.onEvent?.('artifact.expired', { taskId: job.data.taskId });
-}
-
-function expiredKey(taskId: string): string {
-  return `${DOWNLOAD_EXPIRED_KEY_PREFIX}${taskId}`;
 }

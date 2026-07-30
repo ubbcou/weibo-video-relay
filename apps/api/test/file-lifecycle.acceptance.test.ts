@@ -3,10 +3,26 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { Queue } from 'bullmq';
+import { Redis } from 'ioredis';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import {
+  DOWNLOAD_CANCEL_KEY_PREFIX,
+  DOWNLOAD_EXPIRED_KEY_PREFIX,
+  DOWNLOAD_QUEUE_NAME,
+  DOWNLOAD_REUSED_TASK_KEY_PREFIX,
+  type DownloadJobData,
+  type DownloadJobResult,
+} from '@ifnet/contracts';
+
 import { createSuccessfulExternalServices } from './support/external-services.js';
-import { getTask, waitForStatus, type CreatedTask } from './support/download-tasks.js';
+import {
+  createdTaskFromResponse,
+  getTask,
+  waitForStatus,
+  type CreatedTask,
+} from './support/download-tasks.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
 
 const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
@@ -103,6 +119,16 @@ describe('download file reuse and lifecycle', () => {
     await waitForStatus(harness, producer, '203.0.113.80', 'downloading');
 
     const inProgressReuse = await createTask(harness, previewToken, '203.0.113.81');
+    const redis = new Redis(harness.redisUrl);
+    const reusedRecord = await redis.get(
+      `${DOWNLOAD_REUSED_TASK_KEY_PREFIX}${inProgressReuse.taskId}`,
+    );
+    redis.disconnect();
+    expect(reusedRecord).not.toContain('203.0.113.81');
+    expect(JSON.parse(reusedRecord ?? '{}')).toMatchObject({
+      authorizationHash: expect.any(String),
+      taskId: inProgressReuse.taskId,
+    });
     const following = await getTask(harness, inProgressReuse, '203.0.113.81');
     expect(following.statusCode).toBe(200);
     expect(following.json()).toMatchObject({
@@ -197,6 +223,180 @@ describe('download file reuse and lifecycle', () => {
     }
 
     await expectPathToDisappear(join(harness.downloadsDirectory, producer.taskId));
+    const expiredRedis = new Redis(harness.redisUrl);
+    for (const [task, remoteAddress] of [
+      [inProgressReuse, '203.0.113.81'],
+      [completedReuse, '203.0.113.82'],
+    ] as const) {
+      expect(await expiredRedis.get(`${DOWNLOAD_REUSED_TASK_KEY_PREFIX}${task.taskId}`)).toBeNull();
+      const expiredRecord = await expiredRedis.get(`${DOWNLOAD_EXPIRED_KEY_PREFIX}${task.taskId}`);
+      expect(expiredRecord).not.toContain(remoteAddress);
+      expect(JSON.parse(expiredRecord ?? '{}')).toMatchObject({
+        authorizationHash: expect.any(String),
+        expiresAt,
+      });
+    }
+    expiredRedis.disconnect();
+  });
+
+  it('removes sensitive completed jobs at artifact expiry while preserving authorized expired status', async () => {
+    let now = Date.now();
+    const clientIp = '203.0.113.85';
+    const sourceUrl = 'https://weibo.com/tv/show/1034:file-lifecycle';
+    const mediaUrl = 'https://f.video.weibocdn.com/video.mp4';
+    const harness = await createHttpHarness({
+      cleanupIntervalMs: 25,
+      externalServices: createSuccessfulExternalServices({ now: vi.fn(() => now) }),
+      workerEnvironment: {
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+    const queue = new Queue<DownloadJobData, DownloadJobResult, 'download'>(DOWNLOAD_QUEUE_NAME, {
+      connection: { url: harness.redisUrl },
+    });
+    const redis = new Redis(harness.redisUrl);
+
+    try {
+      const previewToken = await createPreviewToken(harness, clientIp);
+      const task = await createTask(harness, previewToken, clientIp);
+      const completed = await waitForStatus(harness, task, clientIp, 'completed');
+      const completedJob = await queue.getJob(task.taskId);
+      expect(completedJob?.data).toMatchObject({
+        clientIp,
+        preview: { mediaUrl, sourceUrl },
+      });
+
+      now = Date.parse(completed.json().expiresAt as string);
+      await expectPathToDisappear(join(harness.downloadsDirectory, task.taskId));
+      await expectJobToDisappear(queue, task.taskId);
+      const expiredRecord = await redis.get(`${DOWNLOAD_EXPIRED_KEY_PREFIX}${task.taskId}`);
+      expect(expiredRecord).not.toContain(clientIp);
+      expect(expiredRecord).not.toContain(sourceUrl);
+      expect(expiredRecord).not.toContain(mediaUrl);
+      expect(JSON.parse(expiredRecord ?? '{}')).toMatchObject({
+        authorizationHash: expect.any(String),
+        expiresAt: Date.parse(completed.json().expiresAt as string),
+      });
+
+      const expired = await getTask(harness, task, clientIp);
+      expect(expired.statusCode).toBe(200);
+      expect(expired.json()).toMatchObject({
+        expiresAt: completed.json().expiresAt,
+        expiresInSeconds: 0,
+        status: 'expired',
+      });
+      expect((await getTask(harness, task, '203.0.113.86')).statusCode).toBe(401);
+      expect(
+        (
+          await getTask(
+            harness,
+            { ...task, cookie: undefined, taskToken: 'invalid-task-token' },
+            clientIp,
+          )
+        ).statusCode,
+      ).toBe(401);
+    } finally {
+      redis.disconnect();
+      await queue.close();
+    }
+  });
+
+  it('removes sensitive failed jobs after the two-day terminal retention period', async () => {
+    let now = Date.now();
+    const clientIp = '203.0.113.87';
+    const harness = await createHttpHarness({
+      cleanupIntervalMs: 25,
+      externalServices: createSuccessfulExternalServices({ now: vi.fn(() => now) }),
+      workerEnvironment: {
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: '/missing-yt-dlp',
+      },
+    });
+    harnesses.push(harness);
+    const queue = new Queue<DownloadJobData, DownloadJobResult, 'download'>(DOWNLOAD_QUEUE_NAME, {
+      connection: { url: harness.redisUrl },
+    });
+
+    try {
+      const previewToken = await createPreviewToken(harness, clientIp);
+      const task = await createTask(harness, previewToken, clientIp);
+      const failed = await waitForStatus(harness, task, clientIp, 'failed');
+      expect(failed.statusCode).toBe(200);
+      const failedJob = await queue.getJob(task.taskId);
+      expect(failedJob?.data).toMatchObject({
+        clientIp,
+        preview: {
+          mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
+          sourceUrl: 'https://weibo.com/tv/show/1034:file-lifecycle',
+        },
+      });
+
+      now = (failedJob?.finishedOn ?? now) + 2 * 24 * 60 * 60 * 1_000 + 1;
+      await expectJobToDisappear(queue, task.taskId);
+      expect((await getTask(harness, task, clientIp)).statusCode).toBe(401);
+    } finally {
+      await queue.close();
+    }
+  });
+
+  it('removes sensitive cancelled jobs after the two-day terminal retention period', async () => {
+    let now = Date.now();
+    const clientIp = '203.0.113.88';
+    const harness = await createHttpHarness({
+      cleanupIntervalMs: 25,
+      externalServices: createSuccessfulExternalServices({ now: vi.fn(() => now) }),
+      workerEnvironment: {
+        FAKE_DOWNLOAD_HANG: '1',
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+    const queue = new Queue<DownloadJobData, DownloadJobResult, 'download'>(DOWNLOAD_QUEUE_NAME, {
+      connection: { url: harness.redisUrl },
+    });
+    const redis = new Redis(harness.redisUrl);
+
+    try {
+      const previewToken = await createPreviewToken(harness, clientIp);
+      const task = await createTask(harness, previewToken, clientIp);
+      await waitForStatus(harness, task, clientIp, 'downloading');
+      const cancellation = await harness.app.inject({
+        headers: { authorization: `Bearer ${task.taskToken}` },
+        method: 'DELETE',
+        remoteAddress: clientIp,
+        url: `/api/tasks/${task.taskId}`,
+      });
+      expect(cancellation.statusCode).toBe(200);
+      expect(cancellation.json()).toMatchObject({ status: 'cancelled' });
+      const cancellationRecord = await redis.get(`${DOWNLOAD_CANCEL_KEY_PREFIX}${task.taskId}`);
+      expect(cancellationRecord).not.toContain(clientIp);
+      expect(cancellationRecord).not.toContain('https://weibo.com/');
+      expect(cancellationRecord).not.toContain('https://f.video.weibocdn.com/');
+      expect(JSON.parse(cancellationRecord ?? '{}')).toMatchObject({
+        attemptsMade: expect.any(Number),
+        authorizationHash: expect.any(String),
+        taskId: task.taskId,
+      });
+
+      const cancelledJob = await waitForFailedJob(queue, task.taskId);
+      expect(cancelledJob.failedReason).toBe('TASK_CANCELLED');
+      expect(cancelledJob.data).toMatchObject({
+        clientIp,
+        preview: {
+          mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
+          sourceUrl: 'https://weibo.com/tv/show/1034:file-lifecycle',
+        },
+      });
+
+      now = (cancelledJob.finishedOn ?? now) + 2 * 24 * 60 * 60 * 1_000 + 1;
+      await expectJobToDisappear(queue, task.taskId);
+    } finally {
+      redis.disconnect();
+      await queue.close();
+    }
   });
 
   it('removes startup orphans and expires completed tasks whose file is missing', async () => {
@@ -250,7 +450,7 @@ describe('download file reuse and lifecycle', () => {
       url: '/api/tasks',
     });
     expect(replacementResponse.statusCode).toBe(201);
-    const replacement = replacementResponse.json() as CreatedTask;
+    const replacement = createdTaskFromResponse(replacementResponse);
     await waitForStatus(harness, replacement, '203.0.113.84', 'completed');
     const processEvents = await readFile(processLog, 'utf8');
     expect(processEvents.match(/download:start/g)).toHaveLength(2);
@@ -281,7 +481,7 @@ async function createTask(
     url: '/api/tasks',
   });
   expect(response.statusCode).toBe(201);
-  return response.json() as CreatedTask;
+  return createdTaskFromResponse(response);
 }
 
 async function expectPathToDisappear(path: string): Promise<void> {
@@ -294,4 +494,27 @@ async function expectPathToDisappear(path: string): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`Timed out waiting for ${path} to be removed`);
+}
+
+async function expectJobToDisappear(
+  queue: Queue<DownloadJobData, DownloadJobResult, 'download'>,
+  taskId: string,
+): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (!(await queue.getJob(taskId))) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for job ${taskId} to be removed`);
+}
+
+async function waitForFailedJob(
+  queue: Queue<DownloadJobData, DownloadJobResult, 'download'>,
+  taskId: string,
+) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const job = await queue.getJob(taskId);
+    if (job && (await job.getState()) === 'failed') return job;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for job ${taskId} to fail`);
 }

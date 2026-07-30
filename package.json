@@ -11,6 +11,7 @@
     "dev:down": "docker compose down",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
+    "secrets:scan": "node scripts/scan-secrets.mjs",
     "smoke:production": "node scripts/verify-production-browser.mjs",
     "pretypecheck": "pnpm --filter @ifnet/contracts build && pnpm --filter @ifnet/download-accounting build && pnpm --filter @ifnet/observability build",
     "test": "vitest run",

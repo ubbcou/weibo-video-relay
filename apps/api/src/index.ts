@@ -14,6 +14,7 @@ import { buildApp } from './app.js';
 import { createBullDownloadTaskService } from './download/task-service.js';
 import { createRedisPreviewProtectionStore } from './preview/preview-protection.js';
 import { createProductionExternalServices } from './runtime/production-external-services.js';
+import { createPrivilegedQuotaPolicy } from './runtime/privileged-quota.js';
 import { createReadinessCheck } from './runtime/readiness.js';
 
 const host = process.env.HOST ?? '0.0.0.0';
@@ -24,6 +25,7 @@ const heartbeatKey = process.env.WORKER_HEARTBEAT_KEY ?? 'worker:heartbeat';
 const heartbeatMaxAgeMs = Number(process.env.WORKER_HEARTBEAT_MAX_AGE_MS ?? '15000');
 const previewTokenSecret =
   process.env.PREVIEW_TOKEN_SECRET || randomBytes(32).toString('base64url');
+const privilegedQuota = createPrivilegedQuotaPolicy(process.env);
 const observability = createStructuredLogger({ service: 'api' });
 
 const redis = new Redis(redisUrl, {
@@ -41,7 +43,9 @@ const storagePressure = createStoragePressureInspector(downloadsDirectory, exter
   pauseUsedPercent: parseOptionalPositiveNumber(process.env.DISK_PAUSE_USED_PERCENT),
   rejectUsedPercent: parseOptionalPositiveNumber(process.env.DISK_REJECT_USED_PERCENT),
 });
-const accounting = createRedisDownloadAccountingStore(redis);
+const accounting = createRedisDownloadAccountingStore(redis, 'download-accounting', {
+  resolveRateLimits: privilegedQuota.resolveDownloadRateLimits,
+});
 const downloadTasks = createBullDownloadTaskService(redis, {
   accounting,
   downloadsDirectory,
@@ -63,7 +67,9 @@ const app = buildApp({
   downloadTasks,
   logIpSecret: previewTokenSecret,
   observability,
-  previewProtection: createRedisPreviewProtectionStore(redis),
+  previewProtection: createRedisPreviewProtectionStore(redis, 'preview-protection', {
+    resolveRateLimits: privilegedQuota.resolvePreviewRateLimits,
+  }),
   previewTokenSecret,
 });
 
