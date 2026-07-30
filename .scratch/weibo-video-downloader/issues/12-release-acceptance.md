@@ -4,7 +4,7 @@
 
 **Blocked by:** 11 — 部署 `wb.ifnet.top` 生产环境
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
 - [x] 所有前置 Task 的格式检查、类型检查、构建、HTTP 验收、Playwright 和部署测试均通过，没有把缺失测试推迟到本 Task 补写。
 - [x] Playwright 在生产候选环境完成输入 URL、预览、创建任务、查看进度、下载、取消和刷新恢复路径。
@@ -13,7 +13,7 @@
 - [x] 使用假上游或受控环境复核 SSRF、500 MB 中止、15 分钟超时、队列容量、每日额度、磁盘降级和 30 分钟过期边界。
 - [x] 验证生产日志足以定位失败，同时不出现完整 IP、Token、敏感查询参数和内部路径。
 - [x] 验证重启 API、Worker 和 Redis 后的任务、额度、文件引用和健康状态符合规格。
-- [ ] 发布检查表记录版本、镜像、环境变量、DNS、证书、备份、冒烟结果和监控确认。
+- [x] 发布检查表记录版本、镜像、环境变量、DNS、证书、备份、冒烟结果和监控确认。
 - [x] 回滚检查表能将服务恢复到上一可用镜像，并说明如何处理升级期间的排队任务和已生成文件。
 - [x] 验收完成后明确记录已知限制：仅公开微博、无 Cookie、单并发、500 MB、30 分钟保存和每日额度。
 
@@ -38,3 +38,10 @@
 - 2026-07-30：备份恢复修复后的本地 `pnpm check` 全量通过：24 个单元测试、86 个
   Docker/Redis/HTTP 验收测试和 18 个 Playwright 测试；格式、类型、构建和 Compose 校验同时
   通过。等待受保护 main 的 GitHub CI 后创建 `v0.1.0`。
+- 2026-07-30：`v0.1.0` 已发布并部署，GitHub Release 与工作流
+  [30506616984](https://github.com/ubbcou/weibo-video-relay/actions/runs/30506616984) 均成功。
+  生产 checkout 与 app/worker/edge 镜像统一为
+  `a10e9fe82fe70bf143436d2a7c790728b59a2405`；部署后短链完整下载、音视频、Range、健康、DNS、
+  HTTPS、容器健康和日志脱敏复验通过。修复后的备份
+  `/opt/wb-ifnet/backups/20260730T020046Z` 自动恢复相同 SHA 容器并通过 SHA256 校验。完整证据与
+  回滚目标已记录在 `docs/releases/v0.1.0.md`，Issue 12 转交维护者最终确认。
