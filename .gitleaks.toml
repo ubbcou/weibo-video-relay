@@ -1,0 +1,4 @@
+title = "ifnet-video-relay secret scanning"
+
+[extend]
+useDefault = true

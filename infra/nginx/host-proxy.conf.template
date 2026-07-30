@@ -1,20 +1,25 @@
 server {
     listen 80 default_server;
     server_name _;
+    server_tokens off;
     return 444;
 }
 
 server {
     listen 80;
     server_name ${APP_DOMAIN};
+    server_tokens off;
 
     root /usr/share/nginx/html;
     index index.html;
     client_max_body_size 4k;
 
+    include /etc/nginx/ifnet-security-headers.conf;
+    add_header Accept-Ranges bytes always;
+
     location = /healthz {
         access_log off;
-        add_header Content-Type text/plain;
+        default_type text/plain;
         return 200 "ok\n";
     }
 
@@ -33,8 +38,6 @@ server {
     location /protected-downloads/ {
         internal;
         alias /data/downloads/;
-        add_header Accept-Ranges bytes always;
-        add_header X-Content-Type-Options nosniff always;
     }
 
     location / {

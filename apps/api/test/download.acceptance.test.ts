@@ -9,7 +9,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
-import { getTask, waitForStatus, waitForTask, type CreatedTask } from './support/download-tasks.js';
+import {
+  createdTaskFromResponse,
+  getTask,
+  waitForStatus,
+  waitForTask,
+  type CreatedTask,
+} from './support/download-tasks.js';
 import { createSuccessfulVideoInspection } from './support/video-inspection.js';
 
 const harnesses: HttpHarness[] = [];
@@ -52,11 +58,21 @@ describe('protected MP4 download', () => {
     });
 
     expect(created.statusCode).toBe(201);
-    expect(created.json()).toMatchObject({
+    const createdTask = created.json() as Record<string, unknown>;
+    expect(createdTask).toMatchObject({
       status: 'queued',
       taskId: expect.any(String),
-      taskToken: expect.any(String),
     });
+    expect(createdTask).not.toHaveProperty('taskToken');
+    expect(created.headers['set-cookie']).toContain(
+      `__Secure-task_token_${String(createdTask.taskId)}=`,
+    );
+    expect(created.headers['set-cookie']).toContain('HttpOnly');
+    expect(created.headers['set-cookie']).toContain('Secure');
+    expect(created.headers['set-cookie']).toContain('SameSite=Strict');
+    expect(created.headers['set-cookie']).toContain(
+      `Path=/api/tasks/${String(createdTask.taskId)}`,
+    );
     expect(created.body).not.toContain('attacker');
 
     const tokenParts = previewToken.split('.');
@@ -80,6 +96,65 @@ describe('protected MP4 download', () => {
     });
     expect(expired.statusCode).toBe(401);
     expect(expired.json()).toMatchObject({ error: { code: 'PREVIEW_TOKEN_EXPIRED' } });
+  });
+
+  it('isolates multiple task cookies by task path and cookie name', async () => {
+    const harness = await createHttpHarness({
+      externalServices: createSuccessfulExternalServices(),
+    });
+    harnesses.push(harness);
+
+    const first = await createTask(
+      harness,
+      await createPreviewToken(
+        harness,
+        '203.0.113.48',
+        'https://weibo.com/tv/show/1034:first-cookie-task',
+      ),
+      '203.0.113.48',
+    );
+    const second = await createTask(
+      harness,
+      await createPreviewToken(
+        harness,
+        '203.0.113.48',
+        'https://weibo.com/tv/show/1034:second-cookie-task',
+      ),
+      '203.0.113.48',
+    );
+
+    expect(first.taskId).not.toBe(second.taskId);
+    expect((await getTask(harness, first, '203.0.113.48')).statusCode).toBe(200);
+
+    const crossed = await harness.app.inject({
+      headers: { cookie: first.cookie },
+      method: 'GET',
+      remoteAddress: '203.0.113.48',
+      url: `/api/tasks/${second.taskId}`,
+    });
+    expect(crossed.statusCode).toBe(401);
+
+    const combined = await harness.app.inject({
+      headers: { cookie: `${first.cookie}; ${second.cookie}` },
+      method: 'GET',
+      remoteAddress: '203.0.113.48',
+      url: `/api/tasks/${second.taskId}`,
+    });
+    expect(combined.statusCode).toBe(200);
+
+    const staleCookieWithValidBearer = await harness.app.inject({
+      headers: {
+        authorization: `Bearer ${second.taskToken}`,
+        cookie: second.cookie?.replace(/=.*/, '=stale-cookie-token'),
+      },
+      method: 'GET',
+      remoteAddress: '203.0.113.48',
+      url: `/api/tasks/${second.taskId}`,
+    });
+    expect(staleCookieWithValidBearer.statusCode).toBe(200);
+    expect(staleCookieWithValidBearer.headers['set-cookie']).toContain(
+      `__Secure-task_token_${second.taskId}=${second.taskToken}`,
+    );
   });
 
   it('runs one real BullMQ task at a time through download, merge, and completion', async () => {
@@ -153,7 +228,7 @@ describe('protected MP4 download', () => {
     expect(wrongToken.statusCode).toBe(401);
 
     const wrongIp = await harness.app.inject({
-      headers: { authorization: `Bearer ${first.taskToken}` },
+      headers: { cookie: first.cookie },
       method: 'GET',
       remoteAddress: '203.0.113.99',
       url: `/api/tasks/${first.taskId}/download`,
@@ -161,7 +236,7 @@ describe('protected MP4 download', () => {
     expect(wrongIp.statusCode).toBe(401);
 
     const authorized = await harness.app.inject({
-      headers: { authorization: `Bearer ${first.taskToken}` },
+      headers: { cookie: first.cookie },
       method: 'GET',
       remoteAddress: '203.0.113.41',
       url: `/api/tasks/${first.taskId}/download`,
@@ -177,7 +252,8 @@ describe('protected MP4 download', () => {
     expect(authorized.body).toBe('');
 
     const taskCookie = completed.headers['set-cookie'];
-    expect(taskCookie).toContain(`Path=/api/tasks/${first.taskId}/download; Max-Age=1800`);
+    expect(taskCookie).toContain(`Path=/api/tasks/${first.taskId}; Max-Age=1800`);
+    expect(taskCookie).toContain('Secure');
     const cookieAuthorized = await harness.app.inject({
       headers: { cookie: String(taskCookie).split(';', 1)[0] },
       method: 'GET',
@@ -192,7 +268,7 @@ describe('protected MP4 download', () => {
       now: vi.fn(() => expiredAt),
     });
     const expired = await expiredApp.inject({
-      headers: { authorization: `Bearer ${first.taskToken}` },
+      headers: { cookie: first.cookie },
       method: 'GET',
       remoteAddress: '203.0.113.41',
       url: `/api/tasks/${first.taskId}/download`,
@@ -388,8 +464,17 @@ describe('protected MP4 download', () => {
 
     expect((await cancelTask(harness, queued, '203.0.113.99')).statusCode).toBe(401);
     expect(
-      (await cancelTask(harness, { ...queued, taskToken: 'invalid-task-token' }, '203.0.113.45'))
-        .statusCode,
+      (
+        await cancelTask(
+          harness,
+          {
+            ...queued,
+            cookie: queued.cookie?.replace(/=.*/, '=invalid-task-token'),
+            taskToken: 'invalid-task-token',
+          },
+          '203.0.113.45',
+        )
+      ).statusCode,
     ).toBe(401);
 
     const queuedCancellation = await cancelTask(harness, queued, '203.0.113.45');
@@ -400,7 +485,10 @@ describe('protected MP4 download', () => {
       status: 'cancelled',
       taskId: queued.taskId,
     });
-    expect((await getTask(harness, queued, '203.0.113.45')).json().status).toBe('cancelled');
+    expectTerminalCookieLifetime(queuedCancellation.headers);
+    const restoredCancellation = await getTask(harness, queued, '203.0.113.45');
+    expect(restoredCancellation.json().status).toBe('cancelled');
+    expectTerminalCookieLifetime(restoredCancellation.headers);
 
     try {
       const activeCancellationPromise = cancelTask(harness, active, '203.0.113.45');
@@ -452,6 +540,7 @@ describe('protected MP4 download', () => {
       },
       maxAttempts: 3,
     });
+    expectTerminalCookieLifetime(failed.headers);
 
     const cancellation = await cancelTask(harness, task, '203.0.113.46');
     expect(cancellation.statusCode).toBe(409);
@@ -473,16 +562,26 @@ async function createTask(
     url: '/api/tasks',
   });
   expect(response.statusCode).toBe(201);
-  return response.json() as CreatedTask;
+  return createdTaskFromResponse(response);
 }
 
 function cancelTask(harness: HttpHarness, task: CreatedTask, remoteAddress: string) {
   return harness.app.inject({
-    headers: { authorization: `Bearer ${task.taskToken}` },
+    headers: { cookie: task.cookie },
     method: 'DELETE',
     remoteAddress,
     url: `/api/tasks/${task.taskId}`,
   });
+}
+
+function expectTerminalCookieLifetime(
+  headers: Record<string, number | string | string[] | undefined>,
+): void {
+  const match = String(headers['set-cookie']).match(/Max-Age=(\d+)/);
+  expect(match?.[1]).toBeDefined();
+  const maxAge = Number(match?.[1]);
+  expect(maxAge).toBeGreaterThan(0);
+  expect(maxAge).toBeLessThanOrEqual(24 * 60 * 60);
 }
 
 async function createPreviewToken(

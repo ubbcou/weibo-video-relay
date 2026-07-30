@@ -15,6 +15,7 @@ FROM nginx:1.29-alpine
 RUN apk add --no-cache openssl
 
 COPY infra/nginx/default.conf /etc/nginx/conf.d/default.conf
+COPY infra/nginx/security-headers.conf /etc/nginx/ifnet-security-headers.conf
 COPY infra/nginx/bootstrap-tls.sh /opt/ifnet/bootstrap-tls.sh
 COPY infra/nginx/host-proxy.conf.template /opt/ifnet/host-proxy.conf.template
 COPY infra/nginx/production.conf.template /opt/ifnet/production.conf.template

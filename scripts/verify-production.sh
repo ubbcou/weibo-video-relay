@@ -30,9 +30,9 @@ fi
 http_headers=$(mktemp)
 https_headers=$(mktemp)
 range_headers=$(mktemp)
-authorization_config=$(mktemp)
-trap 'rm -f "$http_headers" "$https_headers" "$range_headers" "$authorization_config"' EXIT
-chmod 600 "$authorization_config"
+cookie_config=$(mktemp)
+trap 'rm -f "$http_headers" "$https_headers" "$range_headers" "$cookie_config"' EXIT
+chmod 600 "$cookie_config"
 
 curl --silent --show-error --dump-header "$http_headers" --output /dev/null \
   --resolve "$domain:80:$origin_ip" "http://$domain/"
@@ -73,10 +73,10 @@ for port in 3000 6379; do
   fi
 done
 
-if [ -n "${TASK_ID:-}" ] && [ -n "${TASK_TOKEN:-}" ]; then
-  printf 'header = "Authorization: Bearer %s"\n' "$TASK_TOKEN" >"$authorization_config"
+if [ -n "${TASK_ID:-}" ] && [ -n "${TASK_COOKIE:-}" ]; then
+  printf 'header = "Cookie: %s"\n' "$TASK_COOKIE" >"$cookie_config"
   curl --fail --silent --show-error \
-    --config "$authorization_config" \
+    --config "$cookie_config" \
     --range 0-0 \
     --dump-header "$range_headers" \
     --output /dev/null \
@@ -85,7 +85,7 @@ if [ -n "${TASK_ID:-}" ] && [ -n "${TASK_TOKEN:-}" ]; then
   grep -Eq '^HTTP/[0-9.]+ 206' "$range_headers"
   grep -Fqi 'accept-ranges: bytes' "$range_headers"
 else
-  echo "Range verification skipped: provide a completed TASK_ID and TASK_TOKEN" >&2
+  echo "Range verification skipped: provide a completed TASK_ID and TASK_COOKIE" >&2
 fi
 
 echo "Public production checks passed for https://$domain"

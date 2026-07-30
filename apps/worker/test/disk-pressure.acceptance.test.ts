@@ -10,7 +10,11 @@ import type { StoragePressureSnapshot } from '@ifnet/download-accounting/storage
 
 import { createSuccessfulExternalServices } from '../../api/test/support/external-services.js';
 import { createHttpHarness, type HttpHarness } from '../../api/test/support/http-harness.js';
-import { getTask, waitForStatus, type CreatedTask } from '../../api/test/support/download-tasks.js';
+import {
+  createdTaskFromResponse,
+  getTask,
+  waitForStatus,
+} from '../../api/test/support/download-tasks.js';
 import { createDownloadWorker } from '../src/download-worker.js';
 
 const fixtureDirectory = fileURLToPath(new URL('../../api/test/fixtures/', import.meta.url));
@@ -43,7 +47,7 @@ describe('worker disk pressure degradation', () => {
       url: '/api/tasks',
     });
     expect(taskResponse.statusCode).toBe(201);
-    const task = taskResponse.json() as CreatedTask;
+    const task = createdTaskFromResponse(taskResponse);
 
     pressure = snapshot('paused', 90);
     const redis = new Redis(harness.redisUrl, { maxRetriesPerRequest: null });
@@ -91,7 +95,7 @@ describe('worker disk pressure degradation', () => {
       url: '/api/tasks',
     });
     expect(taskResponse.statusCode).toBe(201);
-    const task = taskResponse.json() as CreatedTask;
+    const task = createdTaskFromResponse(taskResponse);
 
     const redis = new Redis(harness.redisUrl, { maxRetriesPerRequest: null });
     const worker = await createDownloadWorker({
@@ -162,7 +166,7 @@ describe('worker disk pressure degradation', () => {
       url: '/api/tasks',
     });
     expect(taskResponse.statusCode).toBe(201);
-    const task = taskResponse.json() as CreatedTask;
+    const task = createdTaskFromResponse(taskResponse);
 
     const redis = new Redis(harness.redisUrl, { maxRetriesPerRequest: null });
     let worker: Awaited<ReturnType<typeof createDownloadWorker>> | undefined;

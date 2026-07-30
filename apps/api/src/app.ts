@@ -3,7 +3,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 
-import type { PreviewQuota, PreviewSuccessResponse, ReadyHealthResponse } from '@ifnet/contracts';
+import {
+  millisecondsUntilNextShanghaiDay,
+  type DownloadTaskResponse,
+  type PreviewQuota,
+  type PreviewSuccessResponse,
+  type ReadyHealthResponse,
+} from '@ifnet/contracts';
 import { fingerprintIp, noopLogger, type StructuredLogger } from '@ifnet/observability';
 
 import type { ExternalServices } from './runtime/external-services.js';
@@ -23,6 +29,8 @@ import {
   type PreviewProtectionStore,
 } from './preview/preview-protection.js';
 import { PreviewTokenError, verifyPreviewToken } from './preview/preview-token.js';
+
+const TASK_COOKIE_MAX_AGE_SECONDS = 2 * 24 * 60 * 60;
 
 export interface AppDependencies {
   checkReadiness: () => Promise<ReadyHealthResponse['checks']>;
@@ -219,7 +227,13 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
         clientIpHash: clientIpHash(request.ip),
         taskId: task.taskId,
       });
-      return reply.code(201).send(task);
+      return reply
+        .header(
+          'Set-Cookie',
+          createTaskTokenCookie(task.taskId, task.taskToken, TASK_COOKIE_MAX_AGE_SECONDS),
+        )
+        .code(201)
+        .send({ quota: task.quota, status: task.status, taskId: task.taskId });
     } catch (error) {
       if (error instanceof PreviewTokenError) {
         const expired = error.failure === 'expired';
@@ -263,7 +277,11 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
     if (!dependencies.downloadTasks) {
       return sendDownloadUnavailable(reply);
     }
-    const taskToken = readBearerToken(request.headers.authorization);
+    const taskToken = readTaskToken(
+      request.headers.authorization,
+      request.headers.cookie,
+      request.params.taskId,
+    );
     if (!taskToken) return sendTaskUnauthorized(reply);
 
     const task = await dependencies.downloadTasks.getTask({
@@ -273,16 +291,8 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
       taskToken,
     });
     if (!task) return sendTaskUnauthorized(reply);
-    if (task.status === 'completed') {
-      const maxAge = Math.max(
-        0,
-        Math.ceil((Date.parse(task.expiresAt) - dependencies.externalServices.now()) / 1_000),
-      );
-      reply.header(
-        'Set-Cookie',
-        `task_token=${taskToken}; HttpOnly; SameSite=Strict; Path=/api/tasks/${request.params.taskId}/download; Max-Age=${maxAge}`,
-      );
-    }
+    const maxAge = taskCookieMaxAge(task, dependencies.externalServices.now());
+    reply.header('Set-Cookie', createTaskTokenCookie(request.params.taskId, taskToken, maxAge));
     return reply.code(200).send(task);
   });
 
@@ -290,7 +300,11 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
     if (!dependencies.downloadTasks) {
       return sendDownloadUnavailable(reply);
     }
-    const taskToken = readBearerToken(request.headers.authorization);
+    const taskToken = readTaskToken(
+      request.headers.authorization,
+      request.headers.cookie,
+      request.params.taskId,
+    );
     if (!taskToken) return sendTaskUnauthorized(reply);
 
     const result = await dependencies.downloadTasks.cancelTask({
@@ -316,15 +330,28 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
       });
     }
     observability.info('task.cancelled', { taskId: request.params.taskId });
-    return reply.code(200).send(result);
+    return reply
+      .header(
+        'Set-Cookie',
+        createTaskTokenCookie(
+          request.params.taskId,
+          taskToken,
+          taskCookieMaxAge(result, dependencies.externalServices.now()),
+        ),
+      )
+      .code(200)
+      .send(result);
   });
 
   app.get<{ Params: { taskId: string } }>('/api/tasks/:taskId/download', async (request, reply) => {
     if (!dependencies.downloadTasks) {
       return sendDownloadUnavailable(reply);
     }
-    const taskToken =
-      readBearerToken(request.headers.authorization) ?? readTaskTokenCookie(request.headers.cookie);
+    const taskToken = readTaskToken(
+      request.headers.authorization,
+      request.headers.cookie,
+      request.params.taskId,
+    );
     if (!taskToken) return sendTaskUnauthorized(reply);
 
     const download = await dependencies.downloadTasks.authorizeDownload({
@@ -352,12 +379,40 @@ function readBearerToken(authorization: string | undefined): string | undefined 
   return match?.[1];
 }
 
-function readTaskTokenCookie(cookie: string | undefined): string | undefined {
+function readTaskToken(
+  authorization: string | undefined,
+  cookie: string | undefined,
+  taskId: string,
+): string | undefined {
+  return readBearerToken(authorization) ?? readTaskTokenCookie(cookie, taskId);
+}
+
+function readTaskTokenCookie(cookie: string | undefined, taskId: string): string | undefined {
+  const cookieName = taskTokenCookieName(taskId);
   return cookie
     ?.split(';')
     .map((part) => part.trim())
-    .find((part) => part.startsWith('task_token='))
-    ?.slice('task_token='.length);
+    .find((part) => part.startsWith(`${cookieName}=`))
+    ?.slice(cookieName.length + 1);
+}
+
+function createTaskTokenCookie(taskId: string, taskToken: string, maxAge: number): string {
+  return `${taskTokenCookieName(taskId)}=${taskToken}; HttpOnly; Secure; SameSite=Strict; Path=/api/tasks/${taskId}; Max-Age=${maxAge}`;
+}
+
+function taskCookieMaxAge(task: DownloadTaskResponse, now: number): number {
+  if (task.status === 'expired') return 0;
+  if (task.status === 'completed') {
+    return Math.max(0, Math.ceil((Date.parse(task.expiresAt) - now) / 1_000));
+  }
+  if (task.status === 'cancelled' || task.status === 'failed') {
+    return Math.max(1, Math.ceil(millisecondsUntilNextShanghaiDay(now) / 1_000));
+  }
+  return TASK_COOKIE_MAX_AGE_SECONDS;
+}
+
+function taskTokenCookieName(taskId: string): string {
+  return `__Secure-task_token_${taskId}`;
 }
 
 function createContentDisposition(fileName: string): string {

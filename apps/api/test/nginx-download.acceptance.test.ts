@@ -8,8 +8,10 @@ import { promisify } from 'node:util';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { createdTaskFromResponse, type CreatedTask } from './support/download-tasks.js';
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
+import { expectNginxSecurityHeaders } from './support/nginx-security-headers.js';
 
 const execFileAsync = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL('../../../', import.meta.url));
@@ -49,6 +51,10 @@ describe('Nginx protected file delivery', () => {
     const nginx = await startNginx(apiPort, harness.downloadsDirectory);
     containers.push(nginx.containerName);
 
+    const homepage = await fetch(`${nginx.origin}/`);
+    expect(homepage.status).toBe(200);
+    expectNginxSecurityHeaders(homepage.headers);
+
     const previewResponse = await fetch(`${nginx.origin}/api/previews`, {
       body: JSON.stringify({ url: 'https://weibo.com/tv/show/1034:5054085358092320' }),
       headers: { 'content-type': 'application/json' },
@@ -64,14 +70,23 @@ describe('Nginx protected file delivery', () => {
       signal: AbortSignal.timeout(5_000),
     });
     expect(createResponse.status).toBe(201);
-    const task = (await createResponse.json()) as { taskId: string; taskToken: string };
+    const taskBody = (await createResponse.json()) as { taskId: string };
+    const creationCookie = createResponse.headers.get('set-cookie')?.split(';', 1)[0];
+    if (!creationCookie) throw new Error('Task creation did not set its authorization cookie');
+    const task: CreatedTask = {
+      cookie: creationCookie,
+      taskId: taskBody.taskId,
+      taskToken: creationCookie.slice(creationCookie.indexOf('=') + 1),
+    };
     const taskCookie = await waitForCompletion(nginx.origin, task);
 
     const direct = await fetch(`${nginx.origin}/protected-downloads/${task.taskId}/video.mp4`);
     expect(direct.status).toBe(404);
+    expectNginxSecurityHeaders(direct.headers);
 
     const unauthorized = await fetch(`${nginx.origin}/api/tasks/${task.taskId}/download`);
     expect(unauthorized.status).toBe(401);
+    expectNginxSecurityHeaders(unauthorized.headers);
 
     const ranged = await fetch(`${nginx.origin}/api/tasks/${task.taskId}/download`, {
       headers: {
@@ -86,6 +101,7 @@ describe('Nginx protected file delivery', () => {
     expect(ranged.headers.get('content-disposition')).toContain(
       "filename*=UTF-8''%E6%B5%8B%E8%AF%95%E8%A7%86%E9%A2%91.mp4",
     );
+    expectNginxSecurityHeaders(ranged.headers);
     expect(await ranged.text()).toBe('fake');
 
     const wrongIpTaskResponse = await harness.app.inject({
@@ -95,10 +111,10 @@ describe('Nginx protected file delivery', () => {
       url: '/api/tasks',
     });
     expect(wrongIpTaskResponse.statusCode).toBe(201);
-    const wrongIpTask = wrongIpTaskResponse.json() as { taskId: string; taskToken: string };
+    const wrongIpTask = createdTaskFromResponse(wrongIpTaskResponse);
     await waitForInjectedCompletion(harness, wrongIpTask, '203.0.113.250');
     const wrongIp = await fetch(`${nginx.origin}/api/tasks/${wrongIpTask.taskId}/download`, {
-      headers: { authorization: `Bearer ${wrongIpTask.taskToken}` },
+      headers: { cookie: wrongIpTask.cookie! },
     });
     expect(wrongIp.status).toBe(401);
 
@@ -154,17 +170,17 @@ async function startNginx(
   throw new Error('Timed out waiting for Nginx');
 }
 
-async function waitForCompletion(
-  origin: string,
-  task: { taskId: string; taskToken: string },
-): Promise<string> {
+async function waitForCompletion(origin: string, task: CreatedTask): Promise<string> {
   const cookie = await pollUntilCompleted(async () => {
     const response = await fetch(`${origin}/api/tasks/${task.taskId}`, {
-      headers: { authorization: `Bearer ${task.taskToken}` },
+      headers: { cookie: task.cookie! },
     });
     const body = (await response.json()) as { status?: string };
     if (response.ok && body.status === 'completed') {
-      return { completed: true, value: response.headers.get('set-cookie')?.split(';', 1)[0] };
+      return {
+        completed: true,
+        value: response.headers.get('set-cookie')?.split(';', 1)[0] ?? task.cookie,
+      };
     }
     return { completed: false };
   });
@@ -174,12 +190,12 @@ async function waitForCompletion(
 
 async function waitForInjectedCompletion(
   harness: HttpHarness,
-  task: { taskId: string; taskToken: string },
+  task: CreatedTask,
   remoteAddress: string,
 ): Promise<void> {
   await pollUntilCompleted(async () => {
     const response = await harness.app.inject({
-      headers: { authorization: `Bearer ${task.taskToken}` },
+      headers: { cookie: task.cookie },
       method: 'GET',
       remoteAddress,
       url: `/api/tasks/${task.taskId}`,

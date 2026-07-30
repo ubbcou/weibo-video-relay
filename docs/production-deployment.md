@@ -81,6 +81,10 @@ chmod 600 .env.production
 - `CERTBOT_EMAIL` 是可接收续期告警的真实邮箱
 - 所有卷名在同一主机上保持不变
 
+自动发布时，特权 IP 和对应额度由 GitHub `production` Environment Variables 注入，不必写入
+服务器的 `.env.production`。示例文件中的同名字段只作为服务器手工部署的可选后备配置；Actions
+注入的 Shell 环境变量优先于 `--env-file`。
+
 `.env.production` 被 Git 和 Docker 构建上下文排除。把它另存到加密密码库；不要提交、粘贴到
 Issue、CI 日志或普通备份目录。
 
@@ -111,6 +115,13 @@ cp .env.production.example .env.production
 `restrict`。私钥只保存到 GitHub `production` Environment，不要复制到服务器或仓库。部署用户
 还需要能够读取仓库和执行 Docker，但不应拥有修改防火墙、SSH 配置或其他系统服务的 sudo
 权限。宿主机 Nginx 配置位于 `infra/host-nginx/`，只在首次部署或入口拓扑变化时由管理员安装。
+安装任何宿主机站点配置前，先安装它们共用的安全响应头片段：
+
+```bash
+sudo install -m 644 -o root -g root \
+  infra/nginx/security-headers.conf \
+  /etc/nginx/ifnet-security-headers.conf
+```
 
 如果仓库是私有的，生产机还要配置一把独立的只读 GitHub Deploy Key，供 `git fetch` 使用。
 它与“GitHub Actions 连接生产机”的 SSH Key 方向相反，不能复用：前者私钥在生产机，后者私钥
@@ -138,11 +149,19 @@ GitHub 仓库中创建名为 `production` 的 Environment，配置以下 Secrets
 | `PRODUCTION_SSH_PRIVATE_KEY` | GitHub Actions 专用私钥全文                   |
 | `PRODUCTION_SSH_KNOWN_HOSTS` | 经过可信渠道核验的完整 `known_hosts` 公钥记录 |
 
-另建 Environment Variable：
+另建 Environment Variables：
 
-| 名称                     | 建议值              |
-| ------------------------ | ------------------- |
-| `PRODUCTION_DEPLOY_PATH` | `/opt/wb-ifnet/app` |
+| 名称                               | 建议值                              |
+| ---------------------------------- | ----------------------------------- |
+| `PRODUCTION_DEPLOY_PATH`           | `/opt/wb-ifnet/app`                 |
+| `PRIVILEGED_IPS`                   | 特权公网 IP；多个精确地址用逗号分隔 |
+| `PRIVILEGED_DOWNLOAD_DAILY_LIMIT`  | `100`                               |
+| `PRIVILEGED_DOWNLOAD_MINUTE_LIMIT` | `20`                                |
+| `PRIVILEGED_PREVIEW_DAILY_LIMIT`   | `200`                               |
+| `PRIVILEGED_PREVIEW_MINUTE_LIMIT`  | `30`                                |
+
+`PRIVILEGED_IPS` 留空时没有特权来源。工作流会先校验 IP 列表只包含 IPv4/IPv6 地址所需字符、四个
+额度均为正整数，再通过 SSH 参数传给远程部署进程；这些值不会写回服务器文件。
 
 Host Key 必须从腾讯云控制台等可信通道获得。先在服务器控制台核对指纹：
 
@@ -171,7 +190,8 @@ git push origin v0.1.0
 
 也可以从 Actions 页面在 `main` 上手工运行 `CI and release`。发布提交必须属于仓库默认分支；
 普通分支 push 和 Pull Request 只运行 CI，不发布镜像、不读取生产 Secrets。回滚使用已有 `v*`
-标签，避免从未合并分支发布生产镜像。
+标签，避免从未合并分支发布生产镜像。修改上述 Environment Variables 后，需要在 `main` 上重新
+手工运行工作流，现有容器不会仅因 GitHub 配置变化而自动更新。
 
 首次 Actions 发布前必须先完成宿主机 Nginx、Let’s Encrypt、80/443 防火墙和服务器初始化；
 DNS 可以在源站验证完成后再切换。发布脚本会：
@@ -375,17 +395,18 @@ APP_DOMAIN=wb.ifnet.top ORIGIN_IP=101.35.246.254 ./scripts/verify-production.sh
 ```
 
 脚本验证 DNS-only IPv4、HTTP 到 HTTPS、TLS 存活接口、错误 Host、内部下载路径以及公网
-3000/6379 不可达。要同时验证授权 Range，先在页面生成一个已完成且未过期的任务，再在不记录
-Shell 历史的会话中提供：
+3000/6379 不可达。要同时验证授权 Range，先在页面生成一个已完成且未过期的任务，从创建响应
+的 `Set-Cookie` 复制该任务的完整 `name=value`（不要写入普通文件），再在不记录 Shell 历史的
+会话中提供：
 
 ```bash
 set +o history
 TASK_ID='<completed-task-id>' \
-TASK_TOKEN='<task-token>' \
+TASK_COOKIE='<__Secure-task_token_task-id=task-token>' \
 APP_DOMAIN=wb.ifnet.top \
 ORIGIN_IP=101.35.246.254 \
 ./scripts/verify-production.sh
-unset TASK_ID TASK_TOKEN
+unset TASK_ID TASK_COOKIE
 set -o history
 ```
 

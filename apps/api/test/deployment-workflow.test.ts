@@ -36,6 +36,33 @@ describe('production deployment workflow', () => {
     expect(workflow).toContain('export DEPLOY_STRATEGY=pull');
     expect(workflow).toContain('./scripts/deploy-production.sh');
   });
+
+  it('validates and forwards privileged quota Environment Variables to production', async () => {
+    const workflow = await readWorkflow();
+
+    for (const name of [
+      'PRIVILEGED_IPS',
+      'PRIVILEGED_DOWNLOAD_DAILY_LIMIT',
+      'PRIVILEGED_DOWNLOAD_MINUTE_LIMIT',
+      'PRIVILEGED_PREVIEW_DAILY_LIMIT',
+      'PRIVILEGED_PREVIEW_MINUTE_LIMIT',
+    ]) {
+      expect(workflow).toContain(`${name}: \${{ vars.${name}`);
+      expect(workflow).toContain(`export ${name}=`);
+    }
+    expect(workflow).toContain('[[ "$PRIVILEGED_IPS" = - ||');
+    expect(workflow).toContain('[[ "$limit" =~ ^[1-9][0-9]*$ ]]');
+  });
+
+  it('scans the working tree and complete Git history for secrets within a fixed timeout', async () => {
+    const workflow = await readWorkflow();
+    const verifyJob = workflow.slice(workflow.indexOf('  verify:'), workflow.indexOf('  publish:'));
+
+    expect(verifyJob).toContain('fetch-depth: 0');
+    expect(verifyJob).toContain('name: Scan working tree and Git history for secrets');
+    expect(verifyJob).toContain('run: pnpm secrets:scan');
+    expect(verifyJob).toContain("SECRET_SCAN_TIMEOUT_MS: '300000'");
+  });
 });
 
 async function readWorkflow(): Promise<string> {

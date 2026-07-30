@@ -12,7 +12,11 @@ import { createStructuredLogger } from '@ifnet/observability';
 
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
-import { waitForStatus, type CreatedTask } from './support/download-tasks.js';
+import {
+  createdTaskFromResponse,
+  waitForStatus,
+  type CreatedTask,
+} from './support/download-tasks.js';
 import { createSuccessfulVideoInspection } from './support/video-inspection.js';
 
 const fixtureDirectory = fileURLToPath(new URL('./fixtures/', import.meta.url));
@@ -301,7 +305,7 @@ async function createTaskFrom(
     url: '/api/tasks',
   });
   expect(response.statusCode).toBe(201);
-  return response.json() as CreatedTask;
+  return createdTaskFromResponse(response);
 }
 
 function getTaskFrom(app: HttpHarness['app'], task: CreatedTask, remoteAddress: string) {

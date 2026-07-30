@@ -13,6 +13,15 @@ export const DOWNLOAD_UNKNOWN_SIZE_RESERVATION = DOWNLOAD_MAX_FILE_BYTES;
 export const DOWNLOAD_QUEUE_RETRY_SECONDS = 2;
 export const DOWNLOAD_ADMISSION_LEASE_MS = 30_000;
 
+export interface DownloadRateLimits {
+  dailyLimit: number;
+  minuteLimit: number;
+}
+
+export interface DownloadAccountingOptions {
+  resolveRateLimits?: (clientIp: string) => DownloadRateLimits | undefined;
+}
+
 export function parseOptionalPositiveNumber(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
   const parsed = Number(value);
@@ -374,6 +383,7 @@ return redis.call('HGET', KEYS[1], 'state')
 export function createRedisDownloadAccountingStore(
   redis: RedisLike,
   prefix = 'download-accounting',
+  options: DownloadAccountingOptions = {},
 ): DownloadAccountingStore {
   const hashed = (value: string) => createHash('sha256').update(value).digest('hex');
   const taskKey = (taskId: string) => `${prefix}:task:${taskId}`;
@@ -389,6 +399,7 @@ export function createRedisDownloadAccountingStore(
     async admit(input) {
       const window = quotaWindowAt(input.now);
       const clientKey = hashed(input.clientIp);
+      const rateLimits = resolveRateLimits(options, input.clientIp);
       const reservation = input.estimatedBytes ?? DOWNLOAD_UNKNOWN_SIZE_RESERVATION;
       const command = createAdmissionCommand({
         artifactKey: artifactKey(input.cacheKey),
@@ -404,6 +415,7 @@ export function createRedisDownloadAccountingStore(
         now: input.now,
         pendingAdmissionsKey,
         pendingExpiresAt: input.pendingExpiresAt,
+        rateLimits,
         reservation,
         taskId: input.taskId,
         taskKey: taskKey(input.taskId),
@@ -422,6 +434,7 @@ export function createRedisDownloadAccountingStore(
         result.globalBytes,
         result.globalOutstanding,
         window.resetsAt,
+        rateLimits,
       );
       if (result.allowed) {
         const artifact = parseArtifact(result.artifactRaw);
@@ -448,6 +461,7 @@ export function createRedisDownloadAccountingStore(
     async getQuota(clientIp, now) {
       const window = quotaWindowAt(now);
       const clientKey = hashed(clientIp);
+      const rateLimits = resolveRateLimits(options, clientIp);
       const raw = await redis.eval(
         READ_QUOTA_SCRIPT,
         5,
@@ -465,6 +479,7 @@ export function createRedisDownloadAccountingStore(
         result.globalBytes,
         result.globalOutstanding,
         window.resetsAt,
+        rateLimits,
       );
     },
     async getRecoveryTaskIds() {
@@ -609,6 +624,7 @@ function createAdmissionCommand(input: {
   now: number;
   pendingAdmissionsKey: string;
   pendingExpiresAt: number;
+  rateLimits: DownloadRateLimits;
   reservation: number;
   reuseFollowersKeyPrefix: string;
   taskId: string;
@@ -629,8 +645,8 @@ function createAdmissionCommand(input: {
       input.generationKey,
     ],
     arguments: [
-      DOWNLOAD_MINUTE_LIMIT,
-      DOWNLOAD_DAILY_LIMIT,
+      input.rateLimits.minuteLimit,
+      input.rateLimits.dailyLimit,
       DOWNLOAD_IP_QUEUED_LIMIT,
       DOWNLOAD_GLOBAL_QUEUE_LIMIT,
       DOWNLOAD_GLOBAL_DAILY_BYTES_LIMIT,
@@ -744,10 +760,11 @@ function createQuota(
   globalBytes: number,
   globalOutstanding: number,
   resetsAt: string,
+  rateLimits: DownloadRateLimits,
 ): DownloadQuota {
   return {
     availability: 'available',
-    dailyRemaining: Math.max(0, DOWNLOAD_DAILY_LIMIT - daily),
+    dailyRemaining: Math.max(0, rateLimits.dailyLimit - daily),
     globalBytesRemaining: Math.max(0, DOWNLOAD_GLOBAL_DAILY_BYTES_LIMIT - globalBytes),
     globalQueueRemaining: Math.max(
       0,
@@ -756,10 +773,22 @@ function createQuota(
         DOWNLOAD_GLOBAL_QUEUE_LIMIT + 1 - globalOutstanding,
       ),
     ),
-    minuteRemaining: Math.max(0, DOWNLOAD_MINUTE_LIMIT - minute),
+    minuteRemaining: Math.max(0, rateLimits.minuteLimit - minute),
     resetsAt,
     storageBytesRemaining: DOWNLOAD_DIRECTORY_SOFT_LIMIT_BYTES,
   };
+}
+
+function resolveRateLimits(
+  options: DownloadAccountingOptions,
+  clientIp: string,
+): DownloadRateLimits {
+  return (
+    options.resolveRateLimits?.(clientIp) ?? {
+      dailyLimit: DOWNLOAD_DAILY_LIMIT,
+      minuteLimit: DOWNLOAD_MINUTE_LIMIT,
+    }
+  );
 }
 
 function retryAfter(limit: AdmissionFailure, window: QuotaWindow, now: number): number {

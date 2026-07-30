@@ -1,10 +1,13 @@
 server {
     listen 80 default_server;
     server_name _;
+    server_tokens off;
+
+    include /etc/nginx/ifnet-security-headers.conf;
 
     location = /healthz {
         access_log off;
-        add_header Content-Type text/plain;
+        default_type text/plain;
         return 200 "ok\n";
     }
 
@@ -16,10 +19,13 @@ server {
 server {
     listen 80;
     server_name ${APP_DOMAIN};
+    server_tokens off;
+
+    include /etc/nginx/ifnet-security-headers.conf;
 
     location = /healthz {
         access_log off;
-        add_header Content-Type text/plain;
+        default_type text/plain;
         return 200 "ok\n";
     }
 
@@ -37,6 +43,7 @@ server {
     listen 443 ssl default_server;
     http2 on;
     server_name _;
+    server_tokens off;
 
     ssl_certificate ${TLS_CERTIFICATE};
     ssl_certificate_key ${TLS_PRIVATE_KEY};
@@ -48,6 +55,7 @@ server {
     listen 443 ssl;
     http2 on;
     server_name ${APP_DOMAIN};
+    server_tokens off;
 
     ssl_certificate ${TLS_CERTIFICATE};
     ssl_certificate_key ${TLS_PRIVATE_KEY};
@@ -61,12 +69,12 @@ server {
     client_max_body_size 4k;
 
     add_header Strict-Transport-Security "max-age=31536000" always;
-    add_header X-Content-Type-Options nosniff always;
-    add_header Referrer-Policy no-referrer always;
+    include /etc/nginx/ifnet-security-headers.conf;
+    add_header Accept-Ranges bytes always;
 
     location = /healthz {
         access_log off;
-        add_header Content-Type text/plain;
+        default_type text/plain;
         return 200 "ok\n";
     }
 
@@ -85,8 +93,6 @@ server {
     location /protected-downloads/ {
         internal;
         alias /data/downloads/;
-        add_header Accept-Ranges bytes always;
-        add_header X-Content-Type-Options nosniff always;
     }
 
     location / {

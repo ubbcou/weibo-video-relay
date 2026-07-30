@@ -67,7 +67,6 @@ export interface CreateDownloadTaskResponse {
   quota: DownloadQuota;
   status: 'queued';
   taskId: string;
-  taskToken: string;
 }
 
 export interface DownloadQuota {
@@ -180,6 +179,15 @@ export const DOWNLOAD_PROCESS_KEY_PREFIX = 'download:process:';
 export const DOWNLOAD_REUSED_TASK_KEY_PREFIX = 'download:reused-task:';
 export const DOWNLOAD_MAX_ATTEMPTS = 3;
 export const DOWNLOAD_MAX_FILE_BYTES = 500 * 1024 * 1024;
+
+const DAY_MS = 24 * 60 * 60 * 1_000;
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1_000;
+
+export function millisecondsUntilNextShanghaiDay(now: number): number {
+  const day = Math.floor((now + SHANGHAI_OFFSET_MS) / DAY_MS);
+  const nextDay = (day + 1) * DAY_MS - SHANGHAI_OFFSET_MS;
+  return Math.max(1, nextDay - now);
+}
 
 export interface DownloadJobData {
   clientIp: string;

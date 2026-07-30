@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { Queue, type Job } from 'bullmq';
@@ -34,6 +34,11 @@ import { noopLogger, type StructuredLogger } from '@ifnet/observability';
 
 import type { PreviewTokenPayload } from '../preview/preview-token.js';
 import {
+  DOWNLOAD_TASK_RECORD_TTL_SECONDS,
+  expiredTaskAuthorizationMatches,
+  readExpiredTask,
+} from './expired-task-store.js';
+import {
   artifactFileExists,
   artifactFromJob,
   hasExpiredMarker,
@@ -41,6 +46,7 @@ import {
   type DownloadQueue,
 } from './file-lifecycle.js';
 import {
+  compactExpiredReusedTask,
   deleteReusedTask,
   readReusedTask,
   saveReusedTask,
@@ -49,14 +55,20 @@ import {
 import {
   cancelledSnapshotFromJob,
   createCancelledSnapshot,
+  createExpiredSnapshot,
   createJobSnapshot,
   createReusedTaskSnapshot,
   getAttempt,
   getFinishedAttempt,
   resolveReusedArtifact,
 } from './task-snapshot.js';
+import {
+  createTaskAuthorizationHash,
+  taskAuthorizationMatches,
+  timingSafeDigestEqual,
+} from './task-authorization.js';
 
-export type CreatedDownloadTask = CreateDownloadTaskResponse;
+export type CreatedDownloadTask = CreateDownloadTaskResponse & { taskToken: string };
 
 export type DownloadTaskSnapshot = DownloadTaskResponse;
 
@@ -356,12 +368,11 @@ export function createBullDownloadTaskService(
       if (admission.artifact || admission.reuseSourceTaskId) {
         const reusedTask: ReusedTaskRecord = {
           artifact: admission.artifact,
+          authorizationHash: createTaskAuthorizationHash(clientIp, hashTaskToken(taskToken)),
           cancelled: false,
-          clientIp,
           createdAt: now,
           sourceTaskId: admission.artifact?.storageTaskId ?? admission.reuseSourceTaskId!,
           taskId,
-          tokenHash: hashTaskToken(taskToken),
         };
         try {
           await saveReusedTask(redis, reusedTask);
@@ -415,8 +426,8 @@ export function createBullDownloadTaskService(
             attempts: DOWNLOAD_MAX_ATTEMPTS,
             backoff: { delay: 100, type: 'exponential' },
             jobId: taskId,
-            removeOnComplete: false,
-            removeOnFail: false,
+            removeOnComplete: { age: DOWNLOAD_TASK_RECORD_TTL_SECONDS },
+            removeOnFail: { age: DOWNLOAD_TASK_RECORD_TTL_SECONDS },
           },
         );
         await accounting.commitAdmission(taskId);
@@ -452,24 +463,40 @@ export function createBullDownloadTaskService(
     getTask: async (input) => {
       const reusedTask = await getAuthorizedReusedTask(redis, input);
       if (reusedTask) {
-        return createReusedTaskSnapshot({
+        const snapshot = await createReusedTaskSnapshot({
           downloadsDirectory: options.downloadsDirectory,
           now: input.now,
           queue,
           redis,
           task: reusedTask,
         });
+        if (snapshot.status === 'expired') {
+          await compactExpiredReusedTask(redis, reusedTask, Date.parse(snapshot.expiresAt));
+        }
+        return snapshot;
       }
       const job = await getAuthorizedJob(queue, input);
       if (!job) {
         const cancellation =
           (await getAuthorizedCancellation(redis, input)) ??
           (await getAuthorizedOwnerCancellation(redis, input));
-        return cancellation
-          ? createCancelledSnapshot({
-              attempt: getFinishedAttempt(cancellation.attemptsMade, DOWNLOAD_MAX_ATTEMPTS),
-              maxAttempts: DOWNLOAD_MAX_ATTEMPTS,
-              taskId: cancellation.taskId,
+        if (cancellation) {
+          return createCancelledSnapshot({
+            attempt: getFinishedAttempt(cancellation.attemptsMade, DOWNLOAD_MAX_ATTEMPTS),
+            maxAttempts: DOWNLOAD_MAX_ATTEMPTS,
+            taskId: cancellation.taskId,
+          });
+        }
+        const expiredTask = await readExpiredTask(redis, input.taskId);
+        return expiredTask &&
+          expiredTaskAuthorizationMatches(
+            expiredTask,
+            input.clientIp,
+            hashTaskToken(input.taskToken),
+          )
+          ? createExpiredSnapshot({
+              expiresAt: expiredTask.expiresAt,
+              taskId: input.taskId,
             })
           : null;
       }
@@ -575,8 +602,11 @@ async function getAuthorizedReusedTask(
   const task = await readReusedTask(redis, input.taskId);
   if (
     !task ||
-    task.clientIp !== input.clientIp ||
-    !taskTokensMatch(task.tokenHash, input.taskToken)
+    !taskAuthorizationMatches(
+      task.authorizationHash,
+      input.clientIp,
+      hashTaskToken(input.taskToken),
+    )
   ) {
     return null;
   }
@@ -607,8 +637,10 @@ async function acknowledgeCancellation(redis: Redis, taskId: string): Promise<vo
   await redis.set(`${DOWNLOAD_CANCEL_ACK_KEY_PREFIX}${taskId}`, '1', 'EX', 60);
 }
 
-interface CancellationRecord extends DownloadJobData {
+interface CancellationRecord {
   attemptsMade: number;
+  authorizationHash: string;
+  taskId: string;
 }
 
 function cancellationKey(taskId: string): string {
@@ -620,7 +652,11 @@ function ownerCancellationKey(taskId: string): string {
 }
 
 function createCancellationRecord(data: DownloadJobData, attemptsMade: number): CancellationRecord {
-  return { ...data, attemptsMade };
+  return {
+    attemptsMade,
+    authorizationHash: createTaskAuthorizationHash(data.clientIp, data.tokenHash),
+    taskId: data.taskId,
+  };
 }
 
 async function getAuthorizedCancellation(
@@ -645,15 +681,28 @@ async function getAuthorizedCancellationAtKey(
   const raw = await redis.get(key);
   if (!raw) return null;
   try {
-    const record = JSON.parse(raw) as CancellationRecord;
-    if (
-      record.taskId !== input.taskId ||
-      record.clientIp !== input.clientIp ||
-      !taskTokensMatch(record.tokenHash, input.taskToken)
-    ) {
+    const record = JSON.parse(raw) as Partial<CancellationRecord> & {
+      clientIp?: string;
+      tokenHash?: string;
+    };
+    const authorized =
+      typeof record.authorizationHash === 'string'
+        ? taskAuthorizationMatches(
+            record.authorizationHash,
+            input.clientIp,
+            hashTaskToken(input.taskToken),
+          )
+        : record.clientIp === input.clientIp &&
+          typeof record.tokenHash === 'string' &&
+          taskTokensMatch(record.tokenHash, input.taskToken);
+    if (record.taskId !== input.taskId || typeof record.attemptsMade !== 'number' || !authorized) {
       return null;
     }
-    return record;
+    return {
+      attemptsMade: record.attemptsMade,
+      authorizationHash: record.authorizationHash ?? '',
+      taskId: record.taskId,
+    };
   } catch {
     return null;
   }
@@ -664,10 +713,7 @@ export function hashTaskToken(token: string): string {
 }
 
 function taskTokensMatch(expectedHash: string, token: string): boolean {
-  const actualHash = hashTaskToken(token);
-  const expected = Buffer.from(expectedHash);
-  const actual = Buffer.from(actualHash);
-  return expected.length === actual.length && timingSafeEqual(expected, actual);
+  return timingSafeDigestEqual(expectedHash, hashTaskToken(token));
 }
 
 async function getAuthorizedJob(

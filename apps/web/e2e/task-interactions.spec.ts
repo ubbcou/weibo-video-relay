@@ -40,8 +40,23 @@ test('访客能看到队列位置、下载进度、尝试次数和独立合并�
 
 test('访客能取消下载任务并看到稳定的取消状态', async ({ page }) => {
   await routePreviewAndCreation(page, 'cancel-task');
+  let cancelled = false;
   await page.route('**/api/tasks/cancel-task', async (route) => {
     if (route.request().method() === 'DELETE') {
+      cancelled = true;
+      await route.fulfill({
+        json: {
+          attempt: 1,
+          canCancel: false,
+          error: { code: 'TASK_CANCELLED', message: '任务已取消。' },
+          maxAttempts: 3,
+          status: 'cancelled',
+          taskId: 'cancel-task',
+        },
+      });
+      return;
+    }
+    if (cancelled) {
       await route.fulfill({
         json: {
           attempt: 1,
@@ -64,37 +79,47 @@ test('访客能取消下载任务并看到稳定的取消状态', async ({ page 
   await expect(page.getByText('任务已取消', { exact: true })).toBeVisible();
   await expect(page.getByText('错误码：TASK_CANCELLED')).toBeVisible();
   await expect(page.getByRole('button', { name: '取消任务' })).toHaveCount(0);
+
+  await page.reload();
+  await expect(page.getByRole('heading', { name: preview.title })).toBeVisible();
+  await expect(page.getByText('任务已取消', { exact: true })).toBeVisible();
 });
 
 test('同一任务的自动重试会展示当前尝试，最终失败显示安全错误码', async ({ page }) => {
   await routePreviewAndCreation(page, 'retry-task');
+  const failedTask = {
+    attempt: 3,
+    canCancel: false,
+    error: {
+      code: 'DOWNLOAD_UPSTREAM_FAILURE',
+      message: '上游视频下载失败，请稍后重新创建任务。',
+    },
+    maxAttempts: 3,
+    status: 'failed',
+    taskId: 'retry-task',
+  };
   const responses = [
     task('downloading', { downloadedBytes: 5, progressPercent: 25 }, 'retry-task', 2),
-    {
-      attempt: 3,
-      canCancel: false,
-      error: {
-        code: 'DOWNLOAD_UPSTREAM_FAILURE',
-        message: '上游视频下载失败，请稍后重新创建任务。',
-      },
-      maxAttempts: 3,
-      status: 'failed',
-      taskId: 'retry-task',
-    },
+    failedTask,
   ];
   await page.route('**/api/tasks/retry-task', async (route) => {
-    await route.fulfill({ json: responses.shift() ?? responses.at(-1) });
+    await route.fulfill({ json: responses.shift() ?? failedTask });
   });
 
   await createTaskFromPage(page);
   await expect(page.getByText('第 2/3 次尝试')).toBeVisible();
   await expect(page.getByText('错误码：DOWNLOAD_UPSTREAM_FAILURE')).toBeVisible({ timeout: 5_000 });
   await expect(page.getByText('上游视频下载失败，请稍后重新创建任务。')).toBeVisible();
+
+  await page.reload();
+  await expect(page.getByRole('heading', { name: preview.title })).toBeVisible();
+  await expect(page.getByText('错误码：DOWNLOAD_UPSTREAM_FAILURE')).toBeVisible();
 });
 
 test('刷新页面后恢复本机当天任务且本地记录不含原始查询参数', async ({ page }) => {
   await routePreviewAndCreation(page, 'restore-task');
   await page.route('**/api/tasks/restore-task', async (route) => {
+    expect(route.request().headers().authorization).toBeUndefined();
     await route.fulfill({ json: task('queued', { queuePosition: 1 }, 'restore-task') });
   });
 
@@ -105,6 +130,8 @@ test('刷新页面后恢复本机当天任务且本地记录不含原始查询�
   );
   expect(saved).not.toContain('https://weibo.com');
   expect(saved).not.toContain('preview-token');
+  expect(saved).not.toContain('taskToken');
+  expect(saved).not.toContain('restore-task-token');
 
   await page.evaluate(() => {
     const key = 'ifnet:weibo-download-tasks:v1';
@@ -126,6 +153,38 @@ test('刷新页面后恢复本机当天任务且本地记录不含原始查询�
     .not.toContain('rawUrl');
 });
 
+test('升级后旧任务先用本地 Token 恢复，成功后删除本地 Token', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.localStorage.setItem(
+      'ifnet:weibo-download-tasks:v1',
+      JSON.stringify([
+        {
+          createdAt: Date.now(),
+          taskId: 'legacy-task',
+          taskToken: 'legacy-task-token',
+          title: '旧版本任务',
+          videoId: 'legacy-video',
+        },
+      ]),
+    );
+  });
+  let requests = 0;
+  await page.route('**/api/tasks/legacy-task', async (route) => {
+    requests += 1;
+    if (requests === 1) {
+      expect(route.request().headers().authorization).toBe('Bearer legacy-task-token');
+    }
+    await route.fulfill({ json: task('queued', { queuePosition: 1 }, 'legacy-task') });
+  });
+
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: '旧版本任务' })).toBeVisible();
+  await expect(page.getByText('队列第 1 位')).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => window.localStorage.getItem('ifnet:weibo-download-tasks:v1')))
+    .not.toContain('legacy-task-token');
+});
+
 test('首次状态请求失败后也会指数退避而不是立即重试', async ({ page }) => {
   await page.addInitScript(() => {
     window.localStorage.setItem(
@@ -134,7 +193,6 @@ test('首次状态请求失败后也会指数退避而不是立即重试', async
         {
           createdAt: Date.now(),
           taskId: 'backoff-task',
-          taskToken: 'backoff-token',
           title: '退避测试视频',
           videoId: 'backoff-video',
         },
@@ -143,6 +201,7 @@ test('首次状态请求失败后也会指数退避而不是立即重试', async
   });
   const requestTimes: number[] = [];
   await page.route('**/api/tasks/backoff-task', async (route) => {
+    expect(route.request().headers().authorization).toBeUndefined();
     requestTimes.push(Date.now());
     if (requestTimes.length === 1) {
       await route.fulfill({
@@ -276,7 +335,10 @@ async function routePreviewAndCreation(page: Page, taskId: string): Promise<void
   await page.route('**/api/tasks', async (route) => {
     if (route.request().method() !== 'POST') return route.fallback();
     await route.fulfill({
-      json: { status: 'queued', taskId, taskToken: `${taskId}-token` },
+      headers: {
+        'set-cookie': `__Secure-task_token_${taskId}=${taskId}-token; HttpOnly; Secure; SameSite=Strict; Path=/api/tasks/${taskId}`,
+      },
+      json: { status: 'queued', taskId },
       status: 201,
     });
   });
