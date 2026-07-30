@@ -15,6 +15,7 @@ import { expectNginxSecurityHeaders } from './support/nginx-security-headers.js'
 
 const execFileAsync = promisify(execFile);
 const repositoryRoot = fileURLToPath(new URL('../../../', import.meta.url));
+const securityHeadersPath = join(repositoryRoot, 'infra/nginx/security-headers.conf');
 const harnesses: HttpHarness[] = [];
 const containers: string[] = [];
 const temporaryDirectories: string[] = [];
@@ -49,7 +50,6 @@ describe('Nginx protected file delivery', () => {
     const address = await harness.app.listen({ host: '0.0.0.0', port: 0 });
     const apiPort = new URL(address).port;
     const nginx = await startNginx(apiPort, harness.downloadsDirectory);
-    containers.push(nginx.containerName);
 
     const homepage = await fetch(`${nginx.origin}/`);
     expect(homepage.status).toBe(200);
@@ -139,10 +139,10 @@ async function startNginx(
     sourceConfig.replace('http://api:3000', `http://host.docker.internal:${apiPort}`),
   );
   const containerName = `ifnet-nginx-${randomUUID()}`;
+  containers.push(containerName);
   await execFileAsync('docker', [
     'run',
     '--detach',
-    '--rm',
     '--name',
     containerName,
     '--add-host',
@@ -152,22 +152,46 @@ async function startNginx(
     '--volume',
     `${configPath}:/etc/nginx/conf.d/default.conf:ro`,
     '--volume',
+    `${securityHeadersPath}:/etc/nginx/ifnet-security-headers.conf:ro`,
+    '--volume',
     `${downloadsDirectory}:/data/downloads:ro`,
     'nginx:1.29-alpine',
   ]);
-  const { stdout } = await execFileAsync('docker', ['port', containerName, '80/tcp']);
-  const match = stdout.trim().match(/127\.0\.0\.1:(\d+)/);
-  if (!match?.[1]) throw new Error('Docker did not publish the Nginx test port');
-  const origin = `http://127.0.0.1:${match[1]}`;
+  const publishedPort = await waitForPublishedPort(containerName, '80/tcp');
+  const origin = `http://127.0.0.1:${publishedPort}`;
   for (let attempt = 0; attempt < 100; attempt += 1) {
     try {
       if ((await fetch(`${origin}/healthz`)).ok) return { containerName, origin };
     } catch {
       // Nginx is still starting.
     }
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error('Timed out waiting for Nginx');
+  const [{ stdout: state }, { stderr: logs }] = await Promise.all([
+    execFileAsync('docker', ['inspect', '--format', '{{json .State}}', containerName]),
+    execFileAsync('docker', ['logs', containerName]),
+  ]);
+  throw new Error(`Timed out waiting for Nginx\n${state.trim()}\n${logs.trim()}`);
+}
+
+async function waitForPublishedPort(containerName: string, containerPort: string): Promise<string> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      const { stdout } = await execFileAsync('docker', ['port', containerName, containerPort]);
+      const match = stdout.trim().match(/127\.0\.0\.1:(\d+)/);
+      if (match?.[1]) return match[1];
+    } catch {
+      // Docker is still publishing the port.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  const [{ stdout: state }, { stderr: logs }] = await Promise.all([
+    execFileAsync('docker', ['inspect', '--format', '{{json .State}}', containerName]),
+    execFileAsync('docker', ['logs', containerName]),
+  ]);
+  throw new Error(
+    `Docker did not publish the Nginx test port ${containerPort}\n${state.trim()}\n${logs.trim()}`,
+  );
 }
 
 async function waitForCompletion(origin: string, task: CreatedTask): Promise<string> {

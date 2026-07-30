@@ -109,7 +109,7 @@ async function startStandaloneTlsNginx(): Promise<{ httpPort: string; tlsPort: s
     waitForPublishedPort(containerName, '80/tcp'),
     waitForPublishedPort(containerName, '443/tcp'),
   ]);
-  await Promise.all([waitForHttp(httpPort), waitForHttps(tlsPort)]);
+  await Promise.all([waitForHttp(httpPort), waitForHttps(tlsPort, containerName)]);
   return { httpPort, tlsPort };
 }
 
@@ -197,7 +197,7 @@ async function startHostProxyChain(): Promise<{
     waitForPublishedPort(outerContainerName, '80/tcp'),
     waitForPublishedPort(outerContainerName, '443/tcp'),
   ]);
-  await waitForHttps(outerPort);
+  await waitForHttps(outerPort, outerContainerName);
   return { innerPort, outerHttpPort, outerPort };
 }
 
@@ -226,7 +226,7 @@ async function waitForHttp(port: string): Promise<void> {
     } catch {
       // Nginx is still starting.
     }
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error('Timed out waiting for host-proxy Nginx');
 }
@@ -240,7 +240,7 @@ async function waitForPublishedPort(containerName: string, containerPort: string
     } catch {
       // Docker is still publishing the port.
     }
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
   const [{ stdout: state }, { stderr: logs }] = await Promise.all([
     execFileAsync('docker', ['inspect', '--format', '{{json .State}}', containerName]),
@@ -251,16 +251,20 @@ async function waitForPublishedPort(containerName: string, containerPort: string
   );
 }
 
-async function waitForHttps(port: string): Promise<void> {
+async function waitForHttps(port: string, containerName: string): Promise<void> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     try {
       if ((await getHttpsResponse(port, '/healthz')).statusCode === 200) return;
     } catch {
       // Nginx is still starting.
     }
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  throw new Error('Timed out waiting for TLS Nginx');
+  const [{ stdout: state }, { stderr: logs }] = await Promise.all([
+    execFileAsync('docker', ['inspect', '--format', '{{json .State}}', containerName]),
+    execFileAsync('docker', ['logs', containerName]),
+  ]);
+  throw new Error(`Timed out waiting for TLS Nginx\n${state.trim()}\n${logs.trim()}`);
 }
 
 async function getHttpsResponse(
