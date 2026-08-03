@@ -59,6 +59,7 @@ interface UpstreamFormat {
 }
 
 interface WeiboUpstreamOptions {
+  componentPlayInfo?: Record<string, unknown>;
   durationSeconds?: number;
   formats?: readonly UpstreamFormat[];
   requiresVisitorSession?: boolean;
@@ -117,7 +118,11 @@ function createWeiboUpstream(options: WeiboUpstreamOptions = {}) {
       }
       return {
         body: JSON.stringify({
-          data: { Component_Play_Playinfo: { mid: '5054085358092320' } },
+          data: {
+            Component_Play_Playinfo: options.componentPlayInfo ?? {
+              mid: '5054085358092320',
+            },
+          },
         }),
         statusCode: 200,
       };
@@ -1321,5 +1326,91 @@ describe('video preview HTTP API', () => {
     });
 
     expect(response.statusCode).toBe(200);
+  });
+
+  it('uses the selected component video when the status contains mixed media', async () => {
+    const sourceId = '1034:5326793888956462';
+    const upstream = createWeiboUpstream({
+      componentPlayInfo: {
+        cover_image: '//wx1.sinaimg.cn/target-cover.jpg',
+        duration: '0:56',
+        duration_time: 56.266,
+        id: sourceId,
+        mid: '5326794062563634',
+        oid: sourceId,
+        title: '目标视频',
+        urls: {
+          '标清 480P': '//f.video.weibocdn.com/target-480.mp4?template=852x480.25.0',
+          '高清 720P': '//f.video.weibocdn.com/target-720.mp4?template=1280x720.25.0',
+        },
+      },
+      statusResponse: {
+        body: JSON.stringify({
+          id: '5326794062563634',
+          mix_media_info: {
+            items: [
+              { data: { oid: '1034:other-video' }, type: 'video' },
+              { data: { oid: sourceId }, type: 'video' },
+            ],
+          },
+          text_raw: '混合媒体微博',
+        }),
+        statusCode: 200,
+      },
+    });
+    const { app } = createInspectorApp({ upstream });
+
+    const response = await app.inject({
+      method: 'POST',
+      payload: { url: `https://video.weibo.com/show?fid=${sourceId}` },
+      url: '/api/previews',
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      durationSeconds: 56.266,
+      estimatedBytes: null,
+      resolution: '1280×720',
+      selectedFormat: '高清 720P',
+      sizeKnown: false,
+      title: '目标视频',
+      videoId: sourceId,
+    });
+  });
+
+  it('preserves known status sizes when component metadata is complete', async () => {
+    const sourceId = '1034:known-size-video';
+    const upstream = createWeiboUpstream({
+      componentPlayInfo: {
+        cover_image: '//wx1.sinaimg.cn/component-cover.jpg',
+        duration_time: 120,
+        id: sourceId,
+        mid: '5054085358092320',
+        title: '组件标题',
+        urls: {
+          '高清 720P': '//f.video.weibocdn.com/component-video.mp4?template=1280x720.25.0',
+        },
+      },
+      formats: [
+        {
+          height: 720,
+          label: 'mp4-720p',
+          size: 600 * 1024 * 1024,
+          url: 'https://f.video.weibocdn.com/status-video.mp4',
+          width: 1280,
+        },
+      ],
+      title: '状态接口标题',
+    });
+    const { app } = createInspectorApp({ upstream });
+
+    const response = await app.inject({
+      method: 'POST',
+      payload: { url: `https://video.weibo.com/show?fid=${sourceId}` },
+      url: '/api/previews',
+    });
+
+    expect(response.statusCode).toBe(422);
+    expect(response.json()).toMatchObject({ error: { code: 'VIDEO_TOO_LARGE' } });
   });
 });

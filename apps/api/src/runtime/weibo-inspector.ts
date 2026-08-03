@@ -31,6 +31,7 @@ async function inspectWeiboVideo(
 ): Promise<VideoInspection> {
   const sourceId = getSourceId(sourceUrl);
   let statusId = sourceId;
+  let componentInspection: VideoInspection | null = null;
   const visitorSession: WeiboVisitorSession = {};
 
   if (sourceUrl.pathname.startsWith('/tv/show/') || sourceUrl.searchParams.has('fid')) {
@@ -45,9 +46,10 @@ async function inspectWeiboVideo(
       },
       method: 'POST',
     });
-    const componentStatusId = readString(
-      readRecord(readRecord(component.data)?.Component_Play_Playinfo)?.mid,
-    );
+    const componentPlayInfo = readRecord(readRecord(component.data)?.Component_Play_Playinfo);
+    componentInspection = parseComponentInspection(componentPlayInfo);
+
+    const componentStatusId = readString(componentPlayInfo?.mid);
     if (!componentStatusId) throw new VideoInspectionError('upstream_failure');
     statusId = componentStatusId;
   }
@@ -58,7 +60,80 @@ async function inspectWeiboVideo(
     headers: { referer: 'https://weibo.com/' },
     method: 'GET',
   });
-  return parseInspection(status);
+  try {
+    return parseInspection(status);
+  } catch (error) {
+    if (
+      componentInspection &&
+      isMixedMediaStatus(status) &&
+      error instanceof VideoInspectionError &&
+      error.failure === 'upstream_failure'
+    ) {
+      return componentInspection;
+    }
+    throw error;
+  }
+}
+
+function isMixedMediaStatus(status: Record<string, unknown>): boolean {
+  const items = readRecord(status.mix_media_info)?.items;
+  return (
+    Array.isArray(items) &&
+    items.some((item) => readString(readRecord(item)?.type)?.toLowerCase() === 'video')
+  );
+}
+
+function parseComponentInspection(
+  playInfo: Record<string, unknown> | null,
+): VideoInspection | null {
+  if (!playInfo) return null;
+
+  const title = readString(playInfo.title) ?? readString(playInfo.name);
+  const thumbnailUrl = readHttpUrl(playInfo.cover_image) ?? readHttpUrl(playInfo.page_pic);
+  const durationSeconds = readDuration(playInfo.duration_time) ?? readDuration(playInfo.duration);
+  const videoId =
+    readString(playInfo.id) ?? readString(playInfo.oid) ?? readString(playInfo.media_id);
+  const formats = parseComponentFormats(playInfo);
+  if (!title || !thumbnailUrl || durationSeconds === null || !videoId || formats.length === 0) {
+    return null;
+  }
+
+  return { durationSeconds, formats, thumbnailUrl, title, videoId };
+}
+
+function parseComponentFormats(playInfo: Record<string, unknown>): VideoFormat[] {
+  const urls = readRecord(playInfo.urls);
+  const formats = Object.entries(urls ?? {}).flatMap(([formatId, value]) => {
+    const format = createComponentFormat(formatId, value);
+    return format ? [format] : [];
+  });
+  if (formats.length > 0) return formats;
+
+  const streamUrl = readString(playInfo.stream_url);
+  const format = createComponentFormat('mp4', streamUrl);
+  return format ? [format] : [];
+}
+
+function createComponentFormat(formatId: string, value: unknown): VideoFormat | null {
+  const mediaUrl = readHttpUrl(value);
+  if (!mediaUrl) return null;
+
+  const url = new URL(mediaUrl);
+  const resolution = `${url.searchParams.get('template') ?? ''} ${formatId}`.match(
+    /(\d{2,5})x(\d{2,5})/i,
+  );
+  const labelHeight = formatId.match(/(\d{3,4})p/i)?.[1];
+  const height = resolution ? Number(resolution[2]) : Number(labelHeight ?? 0);
+  const width = resolution ? Number(resolution[1]) : 0;
+
+  return {
+    container: url.pathname.toLowerCase().endsWith('.mp4') ? 'mp4' : '',
+    estimatedBytes: null,
+    formatId,
+    height,
+    mediaUrl,
+    width,
+  };
 }
 
 async function requestWeiboJson(
@@ -282,4 +357,25 @@ function readNumber(value: unknown): number | null {
     return Number.isFinite(parsed) ? parsed : null;
   }
   return null;
+}
+
+function readDuration(value: unknown): number | null {
+  const number = readNumber(value);
+  if (number !== null) return number;
+
+  const parts = readString(value)?.split(':').map(Number);
+  if (!parts || parts.length < 2 || parts.some((part) => !Number.isFinite(part))) return null;
+  return parts.reduce((total, part) => total * 60 + part, 0);
+}
+
+function readHttpUrl(value: unknown): string | null {
+  const rawUrl = readString(value);
+  if (!rawUrl) return null;
+
+  try {
+    const url = new URL(rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null;
+  } catch {
+    return null;
+  }
 }
