@@ -95,6 +95,7 @@ API 启动时会对账 BullMQ、下载账本、存储预留和文件目录，释
 
 - 规格：`.scratch/weibo-video-downloader/spec.md`
 - Task：`.scratch/weibo-video-downloader/issues/`
+- 技术方案：`docs/technical-solution.md`
 - 生产部署：`docs/production-deployment.md`
 - GitHub Actions：`.github/workflows/ci.yml`（`v*` 标签或手工触发发布 GHCR 镜像并部署生产环境）
 - Agent 约定：`AGENTS.md` 与 `docs/agents/`
