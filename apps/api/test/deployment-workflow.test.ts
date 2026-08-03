@@ -43,6 +43,8 @@ describe('production deployment workflow', () => {
     expect(promotion).toContain('production-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}');
     expect(promotion).toContain('deployment-intent.json');
     expect(promotion).toContain('cosign sign --yes "$intent_ref"');
+    expect(promotion).toContain('cd "$intent_directory"');
+    expect(promotion).not.toContain('--disable-path-validation');
     expect(promotion).not.toContain(':production');
   });
 
