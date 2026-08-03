@@ -15,7 +15,7 @@ services:
         max-file: '2'
 
   edge:
-    image: ${EDGE_IMAGE:-ifnet-video-relay-edge}:${RELEASE_TAG:-local}
+    image: ${EDGE_IMAGE_REF:-ifnet-video-relay-edge:local}
     build:
       context: .
       dockerfile: infra/nginx/Dockerfile
@@ -43,7 +43,7 @@ services:
         max-file: '3'
 
   api:
-    image: ${APP_IMAGE:-ifnet-video-relay-app}:${RELEASE_TAG:-local}
+    image: ${APP_IMAGE_REF:-ifnet-video-relay-app:local}
     build:
       context: .
       dockerfile: infra/node/Dockerfile
@@ -85,7 +85,7 @@ services:
         max-file: '3'
 
   worker:
-    image: ${APP_IMAGE:-ifnet-video-relay-app}:${RELEASE_TAG:-local}
+    image: ${APP_IMAGE_REF:-ifnet-video-relay-app:local}
     build:
       context: .
       dockerfile: infra/node/Dockerfile

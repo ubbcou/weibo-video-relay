@@ -111,6 +111,16 @@ pull_images() {
   done
 }
 
+require_digest_image() {
+  variable_name=$1
+  image_reference=$2
+
+  if ! printf '%s\n' "$image_reference" | grep -Eq '^[^[:space:]@]+@sha256:[0-9a-f]{64}$'; then
+    echo "$variable_name must be a full immutable image reference ending in @sha256:<64 lowercase hex characters>" >&2
+    return 1
+  fi
+}
+
 wait_for_http() {
   attempts=0
   until curl --fail --silent --show-error \
@@ -150,6 +160,8 @@ case "$deployment_strategy" in
     compose build
     ;;
   pull)
+    require_digest_image APP_IMAGE_REF "${APP_IMAGE_REF:-}"
+    require_digest_image EDGE_IMAGE_REF "${EDGE_IMAGE_REF:-}"
     if [ "$deployment_mode" = standalone ]; then
       pull_images edge api worker redis certbot-renew
     else

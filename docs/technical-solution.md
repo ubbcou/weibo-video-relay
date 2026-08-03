@@ -72,18 +72,18 @@ flowchart LR
 
 ## 4. 技术选型
 
-| 层级  | 选型                        | 当前基线                       | 选择理由                                                   |
-| ----- | --------------------------- | ------------------------------ | ---------------------------------------------------------- |
-| 工程  | pnpm workspace + TypeScript | pnpm 10.15、Node.js 22         | 前后端共享类型，单仓统一构建、测试和依赖锁定               |
-| Web   | React + Ant Design + Vite   | React 19、Ant Design 6、Vite 8 | 适合单页表单和状态反馈，构建产物可直接交给 Nginx           |
-| API   | Fastify                     | Fastify 5                      | 运行开销小，HTTP 测试边界清晰，适合显式依赖注入            |
-| 队列  | BullMQ                      | BullMQ 5                       | 基于 Redis 提供任务状态、重试、停滞恢复和单并发锁          |
-| 状态  | Redis + AOF                 | Redis 7.4                      | 同时承载队列、短期授权、额度、缓存和原子 Lua 账本          |
-| 下载  | yt-dlp                      | Alpine 包                      | 处理微博媒体下载，避免自行维护易变的上游下载协议           |
-| 封装  | ffmpeg                      | `-c copy`                      | 只做 MP4 无损复用，不承担高 CPU 转码                       |
-| 边缘  | Nginx                       | Nginx 1.29                     | 静态资源、反向代理、内部文件授权和 Range 传输              |
-| 部署  | Docker Compose              | 单机 5 服务                    | 符合当前 2 核 4 GB 和单区域场景，运维复杂度最低            |
-| CI/CD | GitHub Actions + GHCR       | SHA 镜像                       | 全量验证后发布不可变镜像，通过 production Environment 部署 |
+| 层级  | 选型                           | 当前基线                       | 选择理由                                                       |
+| ----- | ------------------------------ | ------------------------------ | -------------------------------------------------------------- |
+| 工程  | pnpm workspace + TypeScript    | pnpm 10.15、Node.js 22         | 前后端共享类型，单仓统一构建、测试和依赖锁定                   |
+| Web   | React + Ant Design + Vite      | React 19、Ant Design 6、Vite 8 | 适合单页表单和状态反馈，构建产物可直接交给 Nginx               |
+| API   | Fastify                        | Fastify 5                      | 运行开销小，HTTP 测试边界清晰，适合显式依赖注入                |
+| 队列  | BullMQ                         | BullMQ 5                       | 基于 Redis 提供任务状态、重试、停滞恢复和单并发锁              |
+| 状态  | Redis + AOF                    | Redis 7.4                      | 同时承载队列、短期授权、额度、缓存和原子 Lua 账本              |
+| 下载  | yt-dlp                         | Alpine 包                      | 处理微博媒体下载，避免自行维护易变的上游下载协议               |
+| 封装  | ffmpeg                         | `-c copy`                      | 只做 MP4 无损复用，不承担高 CPU 转码                           |
+| 边缘  | Nginx                          | Nginx 1.29                     | 静态资源、反向代理、内部文件授权和 Range 传输                  |
+| 部署  | Docker Compose                 | 单机 5 服务                    | 符合当前 2 核 4 GB 和单区域场景，运维复杂度最低                |
+| CI/CD | GitHub Actions + GHCR + Cosign | 摘要镜像与签名部署意图         | 全量验证后签名不可变镜像，经 production 审批后由服务器主动拉取 |
 
 第一版不引入数据库和对象存储。当前数据都是短生命周期的任务、额度与临时文件，引入额外持久化组件会增加备份、一致性和运维成本，却不会改善既定产品边界。
 
@@ -264,12 +264,20 @@ Compose 为 Worker 分配约 1.5 CPU/1.5 GB，API 约 0.5 CPU/640 MB，Redis 约
 ### 12.2 CI/CD
 
 1. Pull Request 和普通 push 执行敏感信息扫描、格式、类型、单元、构建、Compose、HTTP 验收和 Playwright。
-2. `v*` 标签或 main 上手工触发通过验证后，构建以完整 Git SHA 标记的 app/edge 镜像并推送 GHCR。
-3. GitHub `production` Environment 审批后，通过固定 Host Key 的 SSH 部署相同 SHA。
-4. 部署脚本只更新应用容器，保留 Redis 与 downloads 卷，并执行 loopback 和 HTTPS 健康验证。
-5. 回滚使用上一可用标签或完整 SHA 镜像；禁止执行会删除卷的 `docker compose down -v`。
+2. `v*` 标签或 main 上手工触发通过验证后，构建 app/edge 镜像，解析完整 SHA256 摘要并使用
+   GitHub OIDC 与 Cosign keyless 签名。
+3. 独立 promotion 工作流经 GitHub `production` Environment 审批，验证镜像身份并发布签名部署意图；
+   GitHub Actions 不持有生产 SSH 私钥，也不向服务器传入 Shell。
+4. 生产 systemd timer 主动发现高序号意图，验证部署意图和两个镜像的签名、仓库、工作流身份与
+   摘要后才更新容器。
+5. 拉取模块保留 Redis 与 downloads 卷，执行 loopback 和 HTTPS 健康验证；失败时自动恢复上一组
+   已验证摘要。
+6. 正常回滚通过新的高序号部署意图指向上一可用标签；GitHub 不可用时只允许使用本机缓存的
+   `previous.json`，禁止执行会删除卷的 `docker compose down -v`。
 
-生产参数、初始化、证书和回滚命令以 [生产部署文档](./production-deployment.md) 为准；候选版本和人工冒烟以 [发布验收清单](./release-acceptance.md) 为准。
+生产参数、初始化和证书以 [生产部署文档](./production-deployment.md) 为准；签名发布、影子切换和
+回滚以 [签名镜像主动拉取部署](./signed-pull-deployment.md) 为准；候选版本和人工冒烟以
+[发布验收清单](./release-acceptance.md) 为准。
 
 ## 13. 测试策略与质量门禁
 
@@ -336,13 +344,15 @@ pnpm check
 - 500 MB、15 分钟、全站字节、队列和磁盘阈值均由服务端强制执行。
 - API/Worker/Redis 重启后任务、额度和有效文件可恢复，孤儿状态能够对账清理。
 - 日志不包含完整 IP、Token、Cookie、带查询参数 URL 和内部文件路径。
-- 发布使用完整 SHA 镜像，Redis 与 downloads 卷在升级和回滚中保持不被删除。
+- 发布使用经过 OIDC 身份验证和 Cosign 签名的完整 SHA256 摘要镜像，Redis 与 downloads 卷在
+  升级和回滚中保持不被删除。
 
 ## 17. 相关文档
 
 - [项目说明](../README.md)
 - [产品规格](../.scratch/weibo-video-downloader/spec.md)
 - [生产部署](./production-deployment.md)
+- [签名镜像主动拉取部署](./signed-pull-deployment.md)
 - [发布验收](./release-acceptance.md)
 - [v0.1.0 发布记录](./releases/v0.1.0.md)
 - [领域文档约定](./agents/domain.md)

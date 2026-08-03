@@ -1,6 +1,6 @@
 services:
   tls-bootstrap:
-    image: ${EDGE_IMAGE:-ifnet-video-relay-edge}:${RELEASE_TAG:-local}
+    image: ${EDGE_IMAGE_REF:-ifnet-video-relay-edge:local}
     build:
       context: .
       dockerfile: infra/nginx/Dockerfile

@@ -69,10 +69,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      id-token: write
       packages: write
-    outputs:
-      image_prefix: ${{ steps.images.outputs.prefix }}
-      release_tag: ${{ steps.images.outputs.release_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,6 +91,11 @@ jobs:
           repository="${GITHUB_REPOSITORY,,}"
           echo "prefix=ghcr.io/$repository" >> "$GITHUB_OUTPUT"
           echo "release_tag=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v3.1.2
 
       - name: Log in to GHCR
         shell: bash
@@ -136,124 +139,31 @@ jobs:
         env:
           IMAGE_PREFIX: ${{ steps.images.outputs.prefix }}
 
-  deploy:
-    needs: publish
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      packages: read
-    environment:
-      name: production
-      url: https://wb.ifnet.top
-    concurrency:
-      group: production
-      cancel-in-progress: false
-    env:
-      DEPLOY_PATH: ${{ vars.PRODUCTION_DEPLOY_PATH }}
-      GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GHCR_USERNAME: ${{ github.actor }}
-      IMAGE_PREFIX: ${{ needs.publish.outputs.image_prefix }}
-      PRIVILEGED_DOWNLOAD_DAILY_LIMIT: ${{ vars.PRIVILEGED_DOWNLOAD_DAILY_LIMIT || '100' }}
-      PRIVILEGED_DOWNLOAD_MINUTE_LIMIT: ${{ vars.PRIVILEGED_DOWNLOAD_MINUTE_LIMIT || '20' }}
-      PRIVILEGED_IPS: ${{ vars.PRIVILEGED_IPS || '-' }}
-      PRIVILEGED_PREVIEW_DAILY_LIMIT: ${{ vars.PRIVILEGED_PREVIEW_DAILY_LIMIT || '200' }}
-      PRIVILEGED_PREVIEW_MINUTE_LIMIT: ${{ vars.PRIVILEGED_PREVIEW_MINUTE_LIMIT || '30' }}
-      RELEASE_TAG: ${{ needs.publish.outputs.release_tag }}
-      SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST }}
-      SSH_KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
-      SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT }}
-      SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
-      SSH_USER: ${{ secrets.PRODUCTION_SSH_USER }}
-    steps:
-      - name: Configure verified SSH access
+      - name: Resolve immutable image digests
+        id: digests
         shell: bash
+        env:
+          IMAGE_PREFIX: ${{ steps.images.outputs.prefix }}
         run: |
           set -euo pipefail
-          : "${SSH_HOST:?Missing PRODUCTION_SSH_HOST}"
-          : "${SSH_USER:?Missing PRODUCTION_SSH_USER}"
-          : "${SSH_PRIVATE_KEY:?Missing PRODUCTION_SSH_PRIVATE_KEY}"
-          : "${SSH_KNOWN_HOSTS:?Missing PRODUCTION_SSH_KNOWN_HOSTS}"
-          SSH_PORT="${SSH_PORT:-22}"
-          DEPLOY_PATH="${DEPLOY_PATH:-/opt/wb-ifnet/app}"
-          [[ "$SSH_HOST" =~ ^[A-Za-z0-9.-]+$ ]]
-          [[ "$SSH_USER" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]
-          [[ "$SSH_PORT" =~ ^[0-9]+$ ]]
-          [[ "$DEPLOY_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]]
-          [[ "$PRIVILEGED_IPS" = - || "$PRIVILEGED_IPS" =~ ^[0-9A-Fa-f:.,]+$ ]]
-          for limit in \
-            "$PRIVILEGED_DOWNLOAD_DAILY_LIMIT" \
-            "$PRIVILEGED_DOWNLOAD_MINUTE_LIMIT" \
-            "$PRIVILEGED_PREVIEW_DAILY_LIMIT" \
-            "$PRIVILEGED_PREVIEW_MINUTE_LIMIT"
-          do
-            [[ "$limit" =~ ^[1-9][0-9]*$ ]]
-          done
-          install -m 700 -d "$HOME/.ssh"
-          printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/production"
-          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
-          chmod 600 "$HOME/.ssh/production" "$HOME/.ssh/known_hosts"
-          ssh-keygen -y -f "$HOME/.ssh/production" >/dev/null
-          if [[ "$SSH_PORT" = 22 ]]; then
-            known_host="$SSH_HOST"
-          else
-            known_host="[$SSH_HOST]:$SSH_PORT"
-          fi
-          ssh-keygen -F "$known_host" -f "$HOME/.ssh/known_hosts" >/dev/null
-          echo "SSH_PORT=$SSH_PORT" >> "$GITHUB_ENV"
-          echo "DEPLOY_PATH=$DEPLOY_PATH" >> "$GITHUB_ENV"
+          resolve_digest() {
+            image=$1
+            digest=$(docker buildx imagetools inspect "$image" | sed -n 's/^Digest:[[:space:]]*//p' | head -n 1)
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf '%s\n' "$digest"
+          }
+          app_image="${IMAGE_PREFIX}-app:${GITHUB_SHA}"
+          edge_image="${IMAGE_PREFIX}-edge:${GITHUB_SHA}"
+          app_digest=$(resolve_digest "$app_image")
+          edge_digest=$(resolve_digest "$edge_image")
+          echo "app_ref=${IMAGE_PREFIX}-app@${app_digest}" >> "$GITHUB_OUTPUT"
+          echo "edge_ref=${IMAGE_PREFIX}-edge@${edge_digest}" >> "$GITHUB_OUTPUT"
 
-      - name: Authenticate production host to GHCR
+      - name: Sign immutable images with GitHub OIDC
         shell: bash
+        env:
+          APP_REF: ${{ steps.digests.outputs.app_ref }}
+          EDGE_REF: ${{ steps.digests.outputs.edge_ref }}
         run: |
           set -euo pipefail
-          [[ "$GHCR_USERNAME" =~ ^[A-Za-z0-9-]+$ ]]
-          printf '%s' "$GHCR_TOKEN" | ssh \
-            -i "$HOME/.ssh/production" \
-            -o IdentitiesOnly=yes \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
-            -p "$SSH_PORT" \
-            "$SSH_USER@$SSH_HOST" \
-            "docker login ghcr.io --username '$GHCR_USERNAME' --password-stdin"
-
-      - name: Deploy commit-addressed release
-        shell: bash
-        run: |
-          set -euo pipefail
-          ssh \
-            -i "$HOME/.ssh/production" \
-            -o IdentitiesOnly=yes \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
-            -p "$SSH_PORT" \
-            "$SSH_USER@$SSH_HOST" \
-            bash -se -- \
-            "$RELEASE_TAG" \
-            "$DEPLOY_PATH" \
-            "$IMAGE_PREFIX" \
-            "$PRIVILEGED_IPS" \
-            "$PRIVILEGED_DOWNLOAD_DAILY_LIMIT" \
-            "$PRIVILEGED_DOWNLOAD_MINUTE_LIMIT" \
-            "$PRIVILEGED_PREVIEW_DAILY_LIMIT" \
-            "$PRIVILEGED_PREVIEW_MINUTE_LIMIT" <<'REMOTE'
-          release_tag=$1
-          deploy_path=$2
-          image_prefix=$3
-          privileged_ips=$4
-          if [ "$privileged_ips" = - ]; then privileged_ips=; fi
-          cd "$deploy_path"
-          git fetch --tags --prune origin
-          git cat-file -e "$release_tag^{commit}"
-          git checkout --detach "$release_tag"
-          export RELEASE_TAG="$release_tag"
-          export APP_IMAGE="${image_prefix}-app"
-          export EDGE_IMAGE="${image_prefix}-edge"
-          export DEPLOY_STRATEGY=pull
-          export PRIVILEGED_IPS="$privileged_ips"
-          export PRIVILEGED_DOWNLOAD_DAILY_LIMIT="$5"
-          export PRIVILEGED_DOWNLOAD_MINUTE_LIMIT="$6"
-          export PRIVILEGED_PREVIEW_DAILY_LIMIT="$7"
-          export PRIVILEGED_PREVIEW_MINUTE_LIMIT="$8"
-          ./scripts/deploy-production.sh
-          REMOTE
+          cosign sign --yes "$APP_REF" "$EDGE_REF"

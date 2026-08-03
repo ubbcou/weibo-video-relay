@@ -97,5 +97,7 @@ API 启动时会对账 BullMQ、下载账本、存储预留和文件目录，释
 - Task：`.scratch/weibo-video-downloader/issues/`
 - 技术方案：`docs/technical-solution.md`
 - 生产部署：`docs/production-deployment.md`
-- GitHub Actions：`.github/workflows/ci.yml`（`v*` 标签或手工触发发布 GHCR 镜像并部署生产环境）
+- GitHub Actions：`.github/workflows/ci.yml` 构建并签名不可变 GHCR 镜像，
+  `.github/workflows/promote-production.yml` 经生产审批发布签名部署意图；服务器通过 systemd 主动
+  拉取、验签、部署和回滚，详见 [签名镜像主动拉取部署](docs/signed-pull-deployment.md)
 - Agent 约定：`AGENTS.md` 与 `docs/agents/`
