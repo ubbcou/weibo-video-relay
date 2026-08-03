@@ -1,0 +1,12 @@
+[Unit]
+Description=Poll for a signed wb.ifnet.top production release
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+RandomizedDelaySec=30s
+Persistent=true
+Unit=wb-release-agent.service
+
+[Install]
+WantedBy=timers.target

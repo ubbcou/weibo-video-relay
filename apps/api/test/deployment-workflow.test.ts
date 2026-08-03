@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 
 describe('production deployment workflow', () => {
-  it('publishes commit-addressed GHCR images only after verification', async () => {
+  it('publishes and signs commit-addressed GHCR images only after verification', async () => {
     const workflow = await readWorkflow();
 
     expect(workflow).toContain('needs: verify');
@@ -11,30 +11,39 @@ describe('production deployment workflow', () => {
     expect(workflow).toContain('git merge-base --is-ancestor');
     expect(workflow).toContain('docker manifest inspect');
     expect(workflow).toContain('packages: write');
+    expect(workflow).toContain('id-token: write');
     expect(workflow).toContain('ghcr.io/$repository');
     expect(workflow).toContain('${GITHUB_SHA}');
+    expect(workflow).toContain('cosign sign --yes "$APP_REF" "$EDGE_REF"');
+    expect(workflow).toContain('docker buildx imagetools inspect');
     expect(workflow).not.toContain(':latest');
   });
 
-  it('protects production secrets and refuses unknown SSH hosts', async () => {
-    const workflow = await readWorkflow();
+  it('removes CI access to the production SSH service', async () => {
+    const [workflow, promotion] = await Promise.all([readWorkflow(), readPromotionWorkflow()]);
 
-    expect(workflow).toContain('name: production');
-    expect(workflow).toContain('PRODUCTION_SSH_PRIVATE_KEY');
-    expect(workflow).toContain('PRODUCTION_SSH_KNOWN_HOSTS');
-    expect(workflow).toContain('StrictHostKeyChecking=yes');
-    expect(workflow).toContain('ssh-keygen -F');
-    expect(workflow).not.toContain('ssh-keyscan');
-    expect(workflow).toContain('cancel-in-progress: false');
+    for (const source of [workflow, promotion]) {
+      expect(source).not.toContain('PRODUCTION_SSH_PRIVATE_KEY');
+      expect(source).not.toContain('PRODUCTION_SSH_KNOWN_HOSTS');
+      expect(source).not.toContain('ssh-keyscan');
+      expect(source).not.toMatch(/\bssh\s/);
+    }
+    expect(promotion).toContain('name: production');
+    expect(promotion).toContain('cancel-in-progress: false');
   });
 
-  it('pulls the exact published revision on the production host', async () => {
-    const workflow = await readWorkflow();
+  it('publishes an environment-approved signed deployment intent', async () => {
+    const promotion = await readPromotionWorkflow();
 
-    expect(workflow).toContain('git checkout --detach "$release_tag"');
-    expect(workflow).toContain('export RELEASE_TAG="$release_tag"');
-    expect(workflow).toContain('export DEPLOY_STRATEGY=pull');
-    expect(workflow).toContain('./scripts/deploy-production.sh');
+    expect(promotion).toContain('workflow_dispatch:');
+    expect(promotion).toContain('environment:');
+    expect(promotion).toContain('id-token: write');
+    expect(promotion).toContain('cosign verify');
+    expect(promotion).toContain('oras push');
+    expect(promotion).toContain('production-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}');
+    expect(promotion).toContain('deployment-intent.json');
+    expect(promotion).toContain('cosign sign --yes "$intent_ref"');
+    expect(promotion).not.toContain(':production');
   });
 
   it('retries transient image pull failures before replacing production services', async () => {
@@ -48,21 +57,14 @@ describe('production deployment workflow', () => {
     );
   });
 
-  it('validates and forwards privileged quota Environment Variables to production', async () => {
-    const workflow = await readWorkflow();
+  it('keeps production configuration local while reconciling signed image digests', async () => {
+    const agent = await readReleaseAgent();
 
-    for (const name of [
-      'PRIVILEGED_IPS',
-      'PRIVILEGED_DOWNLOAD_DAILY_LIMIT',
-      'PRIVILEGED_DOWNLOAD_MINUTE_LIMIT',
-      'PRIVILEGED_PREVIEW_DAILY_LIMIT',
-      'PRIVILEGED_PREVIEW_MINUTE_LIMIT',
-    ]) {
-      expect(workflow).toContain(`${name}: \${{ vars.${name}`);
-      expect(workflow).toContain(`export ${name}=`);
-    }
-    expect(workflow).toContain('[[ "$PRIVILEGED_IPS" = - ||');
-    expect(workflow).toContain('[[ "$limit" =~ ^[1-9][0-9]*$ ]]');
+    expect(agent).toContain('ENV_FILE:-/etc/wb-release-agent/production.env');
+    expect(agent).toContain('export APP_IMAGE_REF="$app_image"');
+    expect(agent).toContain('export EDGE_IMAGE_REF="$edge_image"');
+    expect(agent).toContain('attempting automatic rollback');
+    expect(agent).not.toContain('PRIVILEGED_IPS=');
   });
 
   it('scans the working tree and complete Git history for secrets within a fixed timeout', async () => {
@@ -80,6 +82,17 @@ async function readWorkflow(): Promise<string> {
   return readFile(new URL('../../../.github/workflows/ci.yml', import.meta.url), 'utf8');
 }
 
+async function readPromotionWorkflow(): Promise<string> {
+  return readFile(
+    new URL('../../../.github/workflows/promote-production.yml', import.meta.url),
+    'utf8',
+  );
+}
+
 async function readDeploymentScript(): Promise<string> {
   return readFile(new URL('../../../scripts/deploy-production.sh', import.meta.url), 'utf8');
+}
+
+async function readReleaseAgent(): Promise<string> {
+  return readFile(new URL('../../../scripts/wb-release-agent.sh', import.meta.url), 'utf8');
 }

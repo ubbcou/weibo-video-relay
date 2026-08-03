@@ -33,9 +33,9 @@ dig +short A wb.ifnet.top
 dig +short AAAA wb.ifnet.top
 ```
 
-当前生产机的入站端口只保留 22、80、443 和 FRP 使用的 50001。SSH 22 允许公网连接，但仅允许
-`wbdeploy` 使用公钥登录；root、密码和键盘交互登录均关闭。以下以 UFW 为例；保留当前控制台
-会话再启用，避免把自己锁在服务器外：
+应用入站端口只保留 80、443 和 FRP 使用的 50001。签名主动拉取迁移期间暂时保留 SSH 22，且只
+允许 `wbdeploy` 使用公钥登录；完成两个已签名版本、回滚演练和私网/控制台恢复验证后必须关闭
+公网 22。以下以迁移期间的 UFW 为例；保留当前控制台会话再启用，避免把自己锁在服务器外：
 
 ```bash
 sudo ufw default deny incoming
@@ -48,8 +48,9 @@ sudo ufw status numbered
 sudo ufw enable
 ```
 
-云厂商安全组必须采用相同规则。若以后有稳定的维护来源地址，应进一步把 22 限制到该 CIDR。
-不要开放 3000、6379、18080 或任何 Docker 动态端口。SSH 生效配置应至少满足：
+云厂商安全组必须采用相同规则。切换完成后，从安全组和 UFW 删除 22；人工维护使用腾讯云控制台
+或 Tailscale/WireGuard 私网。不要开放 3000、6379、18080 或任何 Docker 动态端口。迁移期间的
+SSH 生效配置应至少满足：
 
 ```text
 permitrootlogin no
@@ -81,9 +82,9 @@ chmod 600 .env.production
 - `CERTBOT_EMAIL` 是可接收续期告警的真实邮箱
 - 所有卷名在同一主机上保持不变
 
-自动发布时，特权 IP 和对应额度由 GitHub `production` Environment Variables 注入，不必写入
-服务器的 `.env.production`。示例文件中的同名字段只作为服务器手工部署的可选后备配置；Actions
-注入的 Shell 环境变量优先于 `--env-file`。
+特权 IP 和对应额度必须写入服务器 root-only 生产环境文件。签名部署意图只包含版本、提交和镜像
+摘要，不包含生产参数、IP 或密钥。旧 GitHub `production` Environment Variables 的实际值需要在
+切换前一次性迁移到 `/etc/wb-release-agent/production.env`。
 
 `.env.production` 被 Git 和 Docker 构建上下文排除。把它另存到加密密码库；不要提交、粘贴到
 Issue、CI 日志或普通备份目录。
@@ -100,8 +101,8 @@ sed -i "s|^PREVIEW_TOKEN_SECRET=.*|PREVIEW_TOKEN_SECRET=$new_secret|" .env.produ
 
 ## 3. 服务器一次性初始化
 
-创建只用于部署的 Linux 用户，将它加入可运行 Docker 的最小权限组，并克隆仓库。生产目录必须
-保持为干净的 Git checkout；`.env.production` 被 Git 忽略，不受切换版本影响：
+仓库 checkout 只用于管理员安装或更新 root-owned release agent，不再作为普通应用发布时执行的
+远程代码。首次安装可继续使用现有目录：
 
 ```bash
 sudo install -d -o wbdeploy -g wbdeploy /opt/wb-ifnet
@@ -111,11 +112,10 @@ cp .env.production.example .env.production
 # 按上一节填写 .env.production
 ```
 
-把腾讯云创建的 GitHub Actions 专用公钥加入该用户的 `~/.ssh/authorized_keys`，建议在公钥前加
-`restrict`。私钥只保存到 GitHub `production` Environment，不要复制到服务器或仓库。部署用户
-还需要能够读取仓库和执行 Docker，但不应拥有修改防火墙、SSH 配置或其他系统服务的 sudo
-权限。宿主机 Nginx 配置位于 `infra/host-nginx/`，只在首次部署或入口拓扑变化时由管理员安装。
-安装任何宿主机站点配置前，先安装它们共用的安全响应头片段：
+新安装不创建 GitHub Actions SSH 公钥。迁移现有环境时暂时保留 Actions 公钥作为回退，完成
+[签名主动拉取切换](./signed-pull-deployment.md)后删除。release agent、Compose 运行时和配置由
+root 拥有；应用发布不能修改这些文件。宿主机 Nginx 配置位于 `infra/host-nginx/`，只在首次部署
+或入口拓扑变化时由管理员安装。安装站点配置前，先安装共用安全响应头片段：
 
 ```bash
 sudo install -m 644 -o root -g root \
@@ -123,81 +123,42 @@ sudo install -m 644 -o root -g root \
   /etc/nginx/ifnet-security-headers.conf
 ```
 
-如果仓库是私有的，生产机还要配置一把独立的只读 GitHub Deploy Key，供 `git fetch` 使用。
-它与“GitHub Actions 连接生产机”的 SSH Key 方向相反，不能复用：前者私钥在生产机，后者私钥
-在 GitHub Environment。
+普通应用发布不执行 `git fetch`。GHCR 包若为私有，生产机只保存独立机器账号的
+`read:packages` Token；公开包优先使用匿名拉取。
 
 ## 4. 配置 GitHub Actions 发布
 
-工作流位于 `.github/workflows/ci.yml`，发布链路为：
+发布由 `.github/workflows/ci.yml` 和 `.github/workflows/promote-production.yml` 分开承担：
 
 1. 完整执行格式、类型、单元、构建、Compose、Docker/HTTP 和 Playwright 检查；
-2. 用提交完整 SHA 构建 `ghcr.io/<owner>/<repo>-app:<sha>` 和
-   `ghcr.io/<owner>/<repo>-edge:<sha>`，推送到 GHCR，不发布可漂移的 `latest`；
-3. 进入受保护的 `production` Environment；
-4. 使用预先保存并校验的 Host Key 通过 SSH 连接生产机；
-5. 使用本次作业的短期 `GITHUB_TOKEN` 登录 GHCR，拉取指定 SHA 镜像；
-6. 切换服务器 checkout 到相同 SHA，运行 loopback-only 生产 Compose 和 HTTPS 健康检查。
+2. 用提交完整 SHA 构建 app/edge 镜像，解析 SHA256 摘要并通过 GitHub OIDC 与 Cosign keyless
+   签名，不发布 `latest`；
+3. 维护者手工运行 promotion 工作流并通过受保护的 `production` Environment 审批；
+4. promotion 验证两个镜像身份，使用 ORAS 发布包含版本、提交和摘要的部署意图，再签名该意图；
+5. 生产服务器 systemd timer 主动发现高序号意图，完成意图与镜像双重验签后拉取摘要镜像；
+6. release agent 运行 loopback-only Compose 和 HTTPS 健康检查，失败时恢复上一已验证摘要。
 
-GitHub 仓库中创建名为 `production` 的 Environment，配置以下 Secrets：
-
-| 名称                         | 内容                                          |
-| ---------------------------- | --------------------------------------------- |
-| `PRODUCTION_SSH_HOST`        | `101.35.246.254`                              |
-| `PRODUCTION_SSH_PORT`        | SSH 端口，默认 `22`                           |
-| `PRODUCTION_SSH_USER`        | 一次性初始化时创建的部署用户                  |
-| `PRODUCTION_SSH_PRIVATE_KEY` | GitHub Actions 专用私钥全文                   |
-| `PRODUCTION_SSH_KNOWN_HOSTS` | 经过可信渠道核验的完整 `known_hosts` 公钥记录 |
-
-另建 Environment Variables：
-
-| 名称                               | 建议值                              |
-| ---------------------------------- | ----------------------------------- |
-| `PRODUCTION_DEPLOY_PATH`           | `/opt/wb-ifnet/app`                 |
-| `PRIVILEGED_IPS`                   | 特权公网 IP；多个精确地址用逗号分隔 |
-| `PRIVILEGED_DOWNLOAD_DAILY_LIMIT`  | `100`                               |
-| `PRIVILEGED_DOWNLOAD_MINUTE_LIMIT` | `20`                                |
-| `PRIVILEGED_PREVIEW_DAILY_LIMIT`   | `200`                               |
-| `PRIVILEGED_PREVIEW_MINUTE_LIMIT`  | `30`                                |
-
-`PRIVILEGED_IPS` 留空时没有特权来源。工作流会先校验 IP 列表只包含 IPv4/IPv6 地址所需字符、四个
-额度均为正整数，再通过 SSH 参数传给远程部署进程；这些值不会写回服务器文件。
-
-Host Key 必须从腾讯云控制台等可信通道获得。先在服务器控制台核对指纹：
-
-```bash
-ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-```
-
-确认后生成 `PRODUCTION_SSH_KNOWN_HOSTS` 的值；默认 22 端口示例：
-
-```bash
-awk '{print "101.35.246.254 " $1 " " $2}' /etc/ssh/ssh_host_ed25519_key.pub
-```
-
-工作流强制 `StrictHostKeyChecking=yes`，不会在运行时通过 `ssh-keyscan` 接受未知主机。
-
-把 Environment 的 Deployment branches and tags 限制为 `main` 分支和 `v*` 标签，并在 GitHub
-方案支持时配置 Required reviewers。Environment 审批通过前，生产 Secrets 不会提供给部署 Job。GitHub 官方说明见
+GitHub `production` Environment 不再保存生产 SSH Secret 或运行参数，只保留 Required reviewers、
+允许的分支/标签和部署审计记录。签名使用短期 OIDC 身份，不创建长期签名私钥。Environment 审批
+通过前不会生成生产部署意图。GitHub 官方说明见
 [Deployment environments](https://docs.github.com/en/actions/concepts/workflows-and-actions/deployment-environments)。
 
-自动发布只在推送 `v*` 标签时发生：
+推送 `v*` 标签会发布并签名镜像：
 
 ```bash
 git tag -a v0.1.0 -m 'Release v0.1.0'
 git push origin v0.1.0
 ```
 
-也可以从 Actions 页面在 `main` 上手工运行 `CI and release`。发布提交必须属于仓库默认分支；
-普通分支 push 和 Pull Request 只运行 CI，不发布镜像、不读取生产 Secrets。回滚使用已有 `v*`
-标签，避免从未合并分支发布生产镜像。修改上述 Environment Variables 后，需要在 `main` 上重新
-手工运行工作流，现有容器不会仅因 GitHub 配置变化而自动更新。
+也可以从 Actions 页面在 `main` 上手工运行 `CI and release`，但 production promotion 只接受
+已经签名的 `v*` 标签。普通分支 push 和 Pull Request 只运行 CI。回滚使用已有 `v*` 标签重新生成
+更高序号的签名意图，避免从未合并分支发布生产镜像。
 
-首次 Actions 发布前必须先完成宿主机 Nginx、Let’s Encrypt、80/443 防火墙和服务器初始化；
-DNS 可以在源站验证完成后再切换。发布脚本会：
+首次主动拉取发布前必须先完成宿主机 Nginx、Let’s Encrypt、80/443 防火墙和 release agent
+初始化；DNS 可以在源站验证完成后再切换。拉取模块会：
 
 1. 校验生产 Compose、域名、邮箱和密钥；
-2. 拉取由 Actions 构建并以完整提交 SHA 标记的 API/Worker 与 Nginx 镜像；
+2. 验证部署意图和镜像签名，按完整 SHA256 摘要拉取 API/Worker 与 Nginx 镜像；
 3. 创建稳定命名的 downloads 和 Redis AOF 卷；
 4. 只在 `127.0.0.1:18080` 启动容器入口；
 5. 先验证 loopback 容器入口，再通过宿主机 Nginx 验证 HTTPS 存活接口。
@@ -282,8 +243,8 @@ docker compose \
 
 ## 6. 版本升级
 
-正常升级通过新的 `v*` 标签触发。CI 或镜像构建失败时不会进入生产部署；`production`
-Environment 的并发策略确保同一时间只执行一次部署，后来的发布不会取消正在进行的发布。
+正常升级先通过新的 `v*` 标签发布并签名镜像，再手工运行 production promotion 并审批。CI、镜像
+签名或部署意图签名失败时，服务器不会接受新版本；promotion 和 release agent 都拒绝并发部署。
 
 升级前在生产机备份：
 
@@ -291,17 +252,16 @@ Environment 的并发策略确保同一时间只执行一次部署，后来的�
 sudo BACKUP_ROOT=/var/backups/wb-ifnet ./scripts/backup-production.sh
 ```
 
-然后在 GitHub 推送新版本标签。发布完成后，从维护者工作站运行
-`./scripts/verify-production.sh`。服务器紧急手工构建只作为 GitHub 不可用时的兜底：
+然后在 GitHub 推送新版本标签，等待镜像签名，运行 `Promote signed production release` 并审批。
+服务器通常在两分钟内主动部署。完成后从维护者工作站运行 `./scripts/verify-production.sh`。GitHub
+不可用时优先使用本机已经验签的上一版本：
 
 ```bash
-git fetch --tags origin
-git switch --detach <NEW_RELEASE_COMMIT>
-DEPLOY_STRATEGY=build ./scripts/deploy-production.sh
+sudo wb-release-agent rollback
 ```
 
-部署不会删除明确命名的卷。不要运行 `docker compose down -v`。保留至少一个上一版本的
-`wb-ifnet-app:<release>` 和 `wb-ifnet-edge:<release>` 镜像，确认新版本稳定后再清理更旧镜像。
+部署不会删除明确命名的卷。不要运行 `docker compose down -v`。至少保留 current/previous 对应的
+两组摘要镜像；确认新版本稳定且回滚目标已更新后再清理更旧镜像。
 
 ## 7. 状态备份与恢复
 
@@ -349,42 +309,21 @@ docker run --rm -v wb_ifnet_redis_data:/target \
 
 ## 8. 回滚
 
-首选回滚方式是在 Actions 页面手工运行 `CI and release`，选择上一可用的 `v*` 标签。工作流会
-重新验证该版本并部署其 SHA 镜像；若镜像已经存在则直接复用，不覆盖已有 SHA 标签，也不需要
-改写 Git 标签。
+首选回滚方式是在 Actions 页面手工运行 `Promote signed production release`，输入上一可用的
+`v*` 标签并审批。工作流会验证旧镜像签名，发布一个序号更高但指向旧摘要的新部署意图；服务器按
+普通发布流程完成切换，不覆盖镜像标签或旧部署意图。
 
-GitHub Actions 不可用时，才在服务器执行下面的紧急回滚。
-
-先阻止 API 接收新任务，并让 Worker 停止领取任务：
+GitHub Actions 不可用时，从腾讯云控制台或私网运维入口执行：
 
 ```bash
-docker compose \
-  --project-name wb-ifnet \
-  --env-file .env.production \
-  -f compose.yaml \
-  -f compose.host-production.yaml \
-  stop api worker
+sudo wb-release-agent rollback
+sudo wb-release-agent status
 ```
 
-如果上一版本镜像仍在本机，切到与该镜像匹配的提交，然后不重建地启动：
-
-```bash
-git switch --detach <PREVIOUS_RELEASE_COMMIT>
-export RELEASE_TAG=<PREVIOUS_RELEASE_SHORT_SHA>
-docker compose \
-  --project-name wb-ifnet \
-  --env-file .env.production \
-  -f compose.yaml \
-  -f compose.host-production.yaml \
-  up -d --no-build api worker edge
-```
-
-Redis 和 downloads 卷保持不变。排队任务会留在 BullMQ，升级时中断的活动任务由既有恢复逻辑在
-剩余重试预算内处理。若回滚版本的数据语义不兼容，先按上一节恢复与该版本配套的完整备份，
-不能只恢复 Redis 或只恢复 downloads。
-
-若旧镜像不存在，切到上一提交后执行 `./scripts/deploy-production.sh` 重建。回滚后重新检查
-`live`、`ready`、页面、任务恢复和授权 Range 下载。
+该命令只使用本机 `previous.json` 中已经验签的摘要，并在完成后交换 current/previous。Redis 和
+downloads 卷保持不变。排队任务留在 BullMQ，中断的活动任务由既有恢复逻辑在剩余重试预算内
+处理。若回滚版本的数据语义不兼容，先恢复与该版本配套的完整备份，不能只恢复 Redis 或只恢复
+downloads。回滚后重新检查 `live`、`ready`、页面、任务恢复和授权 Range 下载。
 
 ## 9. 公网安全验收
 

@@ -1,0 +1,146 @@
+name: Promote signed production release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Signed v* release tag to promote
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    environment:
+      name: production
+      url: https://wb.ifnet.top
+    concurrency:
+      group: production-promotion
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v3.1.2
+
+      - name: Install ORAS
+        uses: oras-project/setup-oras@1d808f7d7f6995cc68b7bf507bfe5c5446e1dc9d # v2.0.1
+        with:
+          version: 1.3.3
+
+      - name: Authenticate to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Resolve and verify signed release images
+        id: release
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]
+          git fetch --force origin \
+            "refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}" \
+            "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          commit=$(git rev-parse "${RELEASE_TAG}^{commit}")
+          git merge-base --is-ancestor "$commit" "origin/${DEFAULT_BRANCH}"
+          repository="${GITHUB_REPOSITORY,,}"
+          image_prefix="ghcr.io/$repository"
+          resolve_digest() {
+            image=$1
+            digest=$(docker buildx imagetools inspect "$image" | sed -n 's/^Digest:[[:space:]]*//p' | head -n 1)
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf '%s\n' "$digest"
+          }
+          app_ref="${image_prefix}-app@$(resolve_digest "${image_prefix}-app:${commit}")"
+          edge_ref="${image_prefix}-edge@$(resolve_digest "${image_prefix}-edge:${commit}")"
+          image_identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/ci.yml@refs/tags/${RELEASE_TAG}"
+          for image_ref in "$app_ref" "$edge_ref"; do
+            cosign verify \
+              --certificate-identity "$image_identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$image_ref" >/dev/null
+          done
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "app_ref=$app_ref" >> "$GITHUB_OUTPUT"
+          echo "edge_ref=$edge_ref" >> "$GITHUB_OUTPUT"
+          echo "deployment_repository=${image_prefix}-deployment" >> "$GITHUB_OUTPUT"
+
+      - name: Publish signed production deployment intent
+        id: intent
+        shell: bash
+        env:
+          APP_REF: ${{ steps.release.outputs.app_ref }}
+          COMMIT: ${{ steps.release.outputs.commit }}
+          DEPLOYMENT_REPOSITORY: ${{ steps.release.outputs.deployment_repository }}
+          EDGE_REF: ${{ steps.release.outputs.edge_ref }}
+          RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          intent_file="$RUNNER_TEMP/deployment-intent.json"
+          intent_tag="production-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          jq -n \
+            --argjson schemaVersion 1 \
+            --argjson runId "$GITHUB_RUN_ID" \
+            --argjson runAttempt "$GITHUB_RUN_ATTEMPT" \
+            --arg releaseTag "$RELEASE_TAG" \
+            --arg commit "$COMMIT" \
+            --arg appImage "$APP_REF" \
+            --arg edgeImage "$EDGE_REF" \
+            --arg createdAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{schemaVersion:$schemaVersion,runId:$runId,runAttempt:$runAttempt,releaseTag:$releaseTag,commit:$commit,appImage:$appImage,edgeImage:$edgeImage,createdAt:$createdAt}' \
+            > "$intent_file"
+          oras push \
+            --artifact-type application/vnd.ifnet.production-deployment.v1+json \
+            "$DEPLOYMENT_REPOSITORY:$intent_tag" \
+            "$intent_file:application/vnd.ifnet.production-deployment.v1+json"
+          intent_digest=$(oras resolve "$DEPLOYMENT_REPOSITORY:$intent_tag")
+          [[ "$intent_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          intent_ref="$DEPLOYMENT_REPOSITORY@$intent_digest"
+          cosign sign --yes "$intent_ref"
+          promotion_identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/promote-production.yml@refs/heads/main"
+          cosign verify \
+            --certificate-identity "$promotion_identity" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$intent_ref" >/dev/null
+          echo "intent_tag=$intent_tag" >> "$GITHUB_OUTPUT"
+          echo "intent_ref=$intent_ref" >> "$GITHUB_OUTPUT"
+
+      - name: Record promotion summary
+        shell: bash
+        env:
+          APP_REF: ${{ steps.release.outputs.app_ref }}
+          EDGE_REF: ${{ steps.release.outputs.edge_ref }}
+          INTENT_REF: ${{ steps.intent.outputs.intent_ref }}
+          RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
+        run: |
+          {
+            echo "## Signed production promotion"
+            echo
+            echo "- Release: \`$RELEASE_TAG\`"
+            echo "- App: \`$APP_REF\`"
+            echo "- Edge: \`$EDGE_REF\`"
+            echo "- Intent: \`$INTENT_REF\`"
+            echo
+            echo "The production host will discover and verify this intent; this workflow does not use SSH."
+          } >> "$GITHUB_STEP_SUMMARY"

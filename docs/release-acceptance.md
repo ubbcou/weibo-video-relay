@@ -141,33 +141,26 @@ git tag -a v0.1.0 -m 'Release v0.1.0'
 git push origin v0.1.0
 ```
 
-在 GitHub `production` Environment 审批部署。工作流必须用标签提交的完整 SHA 构建不可变
-app/edge 镜像，并将相同 SHA 部署到生产。部署完成后再次执行 ready、页面、长/短链接、Range、
-端口隔离和日志检查，确认 30 分钟内没有异常重启或持续错误。
+等待 `CI and release` 使用标签提交构建镜像、解析完整 SHA256 摘要并完成 Cosign keyless 签名。
+随后手工运行 `Promote signed production release`，输入同一标签并通过 GitHub `production`
+Environment 审批。工作流必须先验证镜像身份，再发布并签名不可变部署意图；生产服务器主动验签
+并部署相同摘要。部署完成后再次执行 ready、页面、长/短链接、Range、端口隔离和日志检查，确认
+30 分钟内没有异常重启或持续错误。
 
 ## 8. 回滚
 
-优先从 Actions 手工运行上一可用 `v*` 标签。若首个版本没有上一标签，使用发布记录中的上一生产
-SHA 和仍保留在主机的完整 SHA 镜像：
+优先从 Actions 手工运行 `Promote signed production release`，输入上一可用 `v*` 标签并审批。
+promotion 会发布更高序号、指向旧摘要的签名意图。GitHub 不可用时，只允许使用本机已经验签的
+previous 状态：
 
 ```bash
-previous_release='<PREVIOUS_PRODUCTION_SHA>'
-git switch --detach "$previous_release"
-export RELEASE_TAG="$previous_release"
-export APP_IMAGE=ghcr.io/ubbcou/weibo-video-relay-app
-export EDGE_IMAGE=ghcr.io/ubbcou/weibo-video-relay-edge
-
-docker compose \
-  --project-name wb-ifnet \
-  --env-file .env.production \
-  -f compose.yaml \
-  -f compose.host-production.yaml \
-  up -d --no-build api worker edge
+sudo wb-release-agent rollback
+sudo wb-release-agent status
 ```
 
-不要执行 `down -v`。Redis 和 downloads 卷必须原样保留，排队任务由旧 Worker 继续处理，已经生成
-且未过期的文件继续有效。只有版本间数据语义不兼容时，才停止全部写入并同时恢复同一时间点的
-Redis 与 downloads 备份，不能只恢复其中一个。
+不要手工修改 `current.json`、`previous.json` 或执行 `down -v`。Redis 和 downloads 卷必须原样
+保留，排队任务由旧 Worker 继续处理，已经生成且未过期的文件继续有效。只有版本间数据语义不兼容
+时，才停止全部写入并同时恢复同一时间点的 Redis 与 downloads 备份，不能只恢复其中一个。
 
 ## 9. 已知限制
 

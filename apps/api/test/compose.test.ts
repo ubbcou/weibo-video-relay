@@ -49,6 +49,9 @@ describe('Docker Compose degradation boundary', () => {
     }
     expect(worker).toContain('cpus: 1.50');
     expect(worker).toContain('mem_limit: 1536m');
+    expect(edge).toContain('${EDGE_IMAGE_REF:-ifnet-video-relay-edge:local}');
+    expect(api).toContain('${APP_IMAGE_REF:-ifnet-video-relay-app:local}');
+    expect(worker).toContain('${APP_IMAGE_REF:-ifnet-video-relay-app:local}');
   });
 
   it('defines a fail-closed standalone TLS edge, automatic renewal, required secrets, and stable volumes', async () => {
