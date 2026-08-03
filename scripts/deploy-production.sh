@@ -128,7 +128,7 @@ wait_for_http() {
     -H "X-Real-IP: 127.0.0.1" \
     -H "X-Forwarded-For: 127.0.0.1" \
     -H "X-Forwarded-Proto: https" \
-    "http://127.0.0.1:$port/api/health/live" >/dev/null
+    "http://127.0.0.1:$port/api/health/ready" >/dev/null
   do
     attempts=$((attempts + 1))
     if [ "$attempts" -ge 30 ]; then
@@ -143,7 +143,7 @@ wait_for_https() {
   attempts=0
   until curl --fail --silent --show-error \
     --resolve "$domain:443:127.0.0.1" \
-    "https://$domain/api/health/live" >/dev/null
+    "https://$domain/api/health/ready" >/dev/null
   do
     attempts=$((attempts + 1))
     if [ "$attempts" -ge 30 ]; then

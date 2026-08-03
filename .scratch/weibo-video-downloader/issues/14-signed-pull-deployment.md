@@ -33,3 +33,6 @@
 - 2026-08-03：仓库侧实现完成。`pnpm check` 通过 63 个单元测试、108 个 Docker/Redis/HTTP
   验收测试和 24 个 Playwright 测试；秘密扫描未发现泄漏。等待 PR CI 验证 Cosign/ORAS 工作流后
   进入生产 observe-only 安装。
+- 2026-08-03：生产完成 `v0.1.3` 影子验签和首次 apply，部署意图与两个镜像签名通过，timer 已在
+  apply 模式运行。生产日志同时证明部署脚本会在容器仍为 `health: starting` 时记录成功；已增加真实
+  Shell 回归测试并将本机 HTTP、HTTPS 发布门槛从 `/live` 提升为 `/ready`，作为第二个签名版本候选。
