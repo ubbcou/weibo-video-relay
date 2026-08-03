@@ -97,8 +97,10 @@ jobs:
           RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
         run: |
           set -euo pipefail
-          intent_file="$RUNNER_TEMP/deployment-intent.json"
+          intent_directory="$RUNNER_TEMP/production-intent"
+          intent_file="$intent_directory/deployment-intent.json"
           intent_tag="production-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "$intent_directory"
           jq -n \
             --argjson schemaVersion 1 \
             --argjson runId "$GITHUB_RUN_ID" \
@@ -110,10 +112,13 @@ jobs:
             --arg createdAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             '{schemaVersion:$schemaVersion,runId:$runId,runAttempt:$runAttempt,releaseTag:$releaseTag,commit:$commit,appImage:$appImage,edgeImage:$edgeImage,createdAt:$createdAt}' \
             > "$intent_file"
-          oras push \
-            --artifact-type application/vnd.ifnet.production-deployment.v1+json \
-            "$DEPLOYMENT_REPOSITORY:$intent_tag" \
-            "$intent_file:application/vnd.ifnet.production-deployment.v1+json"
+          (
+            cd "$intent_directory"
+            oras push \
+              --artifact-type application/vnd.ifnet.production-deployment.v1+json \
+              "$DEPLOYMENT_REPOSITORY:$intent_tag" \
+              "deployment-intent.json:application/vnd.ifnet.production-deployment.v1+json"
+          )
           intent_digest=$(oras resolve "$DEPLOYMENT_REPOSITORY:$intent_tag")
           [[ "$intent_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           intent_ref="$DEPLOYMENT_REPOSITORY@$intent_digest"
