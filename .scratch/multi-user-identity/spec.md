@@ -55,3 +55,20 @@
 ## 后续接入
 
 完整架构和生产迁移步骤见 `docs/multi-user-identity-plan.md`。本功能目录中的任务只覆盖可独立验证的交付增量，避免在第一批改动中同时修改额度、任务、Web 和生产部署。
+
+## Task Map
+
+| Task                                  | 内容                   | 状态            | 依赖          |
+| ------------------------------------- | ---------------------- | --------------- | ------------- |
+| `01-identity-domain`                  | 身份领域模型与模块接口 | ready-for-human | 无            |
+| `02-redis-identity-repository`        | Redis 身份仓储         | ready-for-human | 01            |
+| `03-identity-operations`              | 私有身份运维命令       | ready-for-human | 02            |
+| `04-session-http`                     | 浏览器会话 HTTP 接口   | ready-for-agent | 02            |
+| `05-request-identity-and-usage`       | 请求身份与成员额度     | ready-for-agent | 04            |
+| `06-task-ownership-v2`                | 任务所有权 V2          | ready-for-agent | 05            |
+| `07-web-session-experience`           | 成员会话 Web 体验      | ready-for-agent | 05            |
+| `08-identity-operations-and-recovery` | 运维手册与恢复能力     | ready-for-agent | 04            |
+| `09-dual-track-production-rollout`    | 签名双轨生产发布       | ready-for-human | 06、07、08    |
+| `10-retire-privileged-ip`             | 退役 IP 特权回退       | ready-for-human | 09 与观察窗口 |
+
+推荐执行顺序：先完成 `04`、`05`；随后可以并行推进 `06`、`07`、`08`；全部验收后执行 `09`；满足生产观察门槛后才能执行 `10`。
