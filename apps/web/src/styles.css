@@ -78,6 +78,38 @@ footer span {
   color: #4a7080;
 }
 
+.masthead-actions {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.contact-link {
+  padding: 7px 10px;
+  border: 1px solid rgba(74, 112, 128, 0.48);
+  color: #39505a;
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-decoration: none;
+  transition:
+    border-color 160ms ease,
+    color 160ms ease,
+    background-color 160ms ease;
+}
+
+.contact-link:hover {
+  border-color: #b84424;
+  color: #8f351f;
+  background: rgba(248, 250, 246, 0.58);
+}
+
+.contact-link:focus-visible {
+  outline: 2px solid #b84424;
+  outline-offset: 3px;
+}
+
 .preview-workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(360px, 0.96fr);
@@ -704,7 +736,15 @@ footer p {
   }
 
   .build-label {
-    max-width: 130px;
+    display: none;
+  }
+
+  .masthead-actions {
+    gap: 10px;
+  }
+
+  .contact-link {
+    padding: 7px 9px;
     text-align: right;
   }
 

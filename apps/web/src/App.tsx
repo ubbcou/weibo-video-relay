@@ -234,7 +234,16 @@ export function App() {
             <img className="brand-mark" src="/logo.svg" alt="" width="34" height="34" />
             <span>Video Relay</span>
           </a>
-          <span className="build-label">公开微博 · 公测版</span>
+          <div className="masthead-actions">
+            <span className="build-label">公开微博 · 公测版</span>
+            <a
+              className="contact-link"
+              href="mailto:ubbcou@outlook.com"
+              aria-label="发送邮件至 ubbcou@outlook.com"
+            >
+              联系方式
+            </a>
+          </div>
         </header>
 
         <section className="preview-workspace" aria-labelledby="page-title">
