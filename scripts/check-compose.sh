@@ -26,6 +26,7 @@ docker compose -f compose.yaml -f compose.host-production.yaml config --quiet
 
 for script in \
   infra/host-nginx/reload-nginx.sh \
+  infra/node/wb-identity \
   infra/release-agent/install.sh \
   infra/release-agent/install-tools.sh \
   infra/certbot/renew-loop.sh \
@@ -34,6 +35,7 @@ for script in \
   infra/nginx/start-production.sh \
   scripts/backup-production.sh \
   scripts/deploy-production.sh \
+  scripts/smoke-application-image.sh \
   scripts/wb-release-agent.sh \
   scripts/verify-production.sh
 do

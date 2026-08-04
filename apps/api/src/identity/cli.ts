@@ -7,11 +7,27 @@ export interface IdentityCliDependencies {
   stdout: (value: string) => void;
 }
 
+export const IDENTITY_CLI_USAGE = [
+  'Usage:',
+  '  wb-identity member create --name <display-name> --profile member',
+  '  wb-identity member list',
+  '  wb-identity member suspend <member-id>',
+  '  wb-identity member activate <member-id>',
+  '  wb-identity credential issue <member-id> --label <device-name>',
+  '  wb-identity credential list <member-id>',
+  '  wb-identity credential revoke <credential-id>',
+  '  wb-identity session revoke-all <member-id>',
+].join('\n');
+
 export async function runIdentityCli(
   arguments_: readonly string[],
   dependencies: IdentityCliDependencies,
 ): Promise<number> {
   try {
+    if (arguments_.length === 1 && arguments_[0] === '--help') {
+      dependencies.stdout(`${IDENTITY_CLI_USAGE}\n`);
+      return 0;
+    }
     const [resource, action, id, ...options] = arguments_;
     if (resource === 'member' && action === 'create') {
       const allOptions = [id, ...options];
@@ -85,18 +101,6 @@ function output(dependencies: IdentityCliDependencies, value: unknown): number {
 }
 
 function usage(dependencies: IdentityCliDependencies): number {
-  dependencies.stderr(
-    [
-      'Usage:',
-      '  wb-identity member create --name <display-name> --profile member',
-      '  wb-identity member list',
-      '  wb-identity member suspend <member-id>',
-      '  wb-identity member activate <member-id>',
-      '  wb-identity credential issue <member-id> --label <device-name>',
-      '  wb-identity credential list <member-id>',
-      '  wb-identity credential revoke <credential-id>',
-      '  wb-identity session revoke-all <member-id>',
-    ].join('\n') + '\n',
-  );
+  dependencies.stderr(`${IDENTITY_CLI_USAGE}\n`);
   return 2;
 }

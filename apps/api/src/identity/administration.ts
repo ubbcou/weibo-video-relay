@@ -102,31 +102,25 @@ export function createIdentityAdministration(
     },
 
     async revokeCredential(credentialId, now) {
-      const credential = await repository.getCredential(credentialId);
-      if (!credential) throw new IdentityAdministrationError('credential_not_found');
-      const revoked: AccessKeyCredential = {
-        ...credential,
-        revokedAt: credential.revokedAt ?? now,
-        status: 'revoked',
-      };
-      await repository.putCredential(revoked);
-      const deleted = await repository.deleteSessionsForCredential(credential.id);
+      const result = await repository.revokeCredential(credentialId, now);
+      if (!result) throw new IdentityAdministrationError('credential_not_found');
       observability.info('identity.credential_revoked', {
-        credentialId: credential.id,
-        deleted,
-        memberId: credential.memberId,
+        credentialId: result.credential.id,
+        deleted: result.deletedSessions,
+        memberId: result.credential.memberId,
       });
-      return credentialSummary(revoked);
+      return credentialSummary(result.credential);
     },
 
     async setMemberStatus(memberId, status, now) {
-      const member = await requireMember(repository, memberId);
-      const updated = { ...member, status, updatedAt: now };
-      await repository.putMember(updated);
-      const deleted =
-        status === 'suspended' ? await repository.deleteSessionsForMember(memberId) : 0;
-      observability.info('identity.member_status_changed', { deleted, memberId, status });
-      return updated;
+      const result = await repository.updateMemberStatus(memberId, status, now);
+      if (!result) throw new IdentityAdministrationError('member_not_found');
+      observability.info('identity.member_status_changed', {
+        deleted: result.deletedSessions,
+        memberId,
+        status,
+      });
+      return result.member;
     },
   };
 }

@@ -1,7 +1,11 @@
 import type { Redis } from 'ioredis';
 
-import type { AccessKeyCredential, Member, MemberSession } from './model.js';
-import type { IdentityRepository } from './repository.js';
+import type { AccessKeyCredential, Member, MemberSession, MemberStatus } from './model.js';
+import type {
+  CredentialRevocationResult,
+  IdentityRepository,
+  MemberStatusUpdateResult,
+} from './repository.js';
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const CREATE_SESSION_SCRIPT = `
@@ -20,10 +24,16 @@ redis.call('HSET', KEYS[3],
   'expiresAt', ARGV[4],
   'idDigest', ARGV[5],
   'memberId', ARGV[1])
-redis.call('PEXPIRE', KEYS[3], ARGV[6])
-redis.call('ZADD', KEYS[4], ARGV[4], ARGV[5])
-redis.call('ZADD', KEYS[5], ARGV[4], ARGV[5])
-redis.call('HSET', KEYS[1], 'lastUsedAt', ARGV[7])
+redis.call('PEXPIREAT', KEYS[3], ARGV[4])
+for index = 4, 5 do
+  redis.call('ZREMRANGEBYSCORE', KEYS[index], '-inf', ARGV[6])
+  redis.call('ZADD', KEYS[index], ARGV[4], ARGV[5])
+  local latest = redis.call('ZRANGE', KEYS[index], -1, -1, 'WITHSCORES')
+  if latest[2] then
+    redis.call('PEXPIREAT', KEYS[index], latest[2])
+  end
+end
+redis.call('HSET', KEYS[1], 'lastUsedAt', ARGV[6])
 return 1
 `;
 
@@ -40,38 +50,50 @@ end
 return 1
 `;
 
-const DELETE_MEMBER_SESSIONS_SCRIPT = `
-local sessionIds = redis.call('ZRANGE', KEYS[1], 0, -1)
-local deleted = 0
-for _, sessionId in ipairs(sessionIds) do
-  local sessionKey = ARGV[1] .. sessionId
-  local credentialId = redis.call('HGET', sessionKey, 'credentialId')
-  if redis.call('DEL', sessionKey) == 1 then
-    deleted = deleted + 1
+const DELETE_INDEXED_SESSIONS_LUA = `
+local function deleteIndexedSessions(indexKey, sessionPrefix, relatedIndexPrefix, relatedField)
+  local sessionIds = redis.call('ZRANGE', indexKey, 0, -1)
+  local deleted = 0
+  for _, sessionId in ipairs(sessionIds) do
+    local sessionKey = sessionPrefix .. sessionId
+    local relatedId = redis.call('HGET', sessionKey, relatedField)
+    if redis.call('DEL', sessionKey) == 1 then
+      deleted = deleted + 1
+    end
+    if relatedId then
+      redis.call('ZREM', relatedIndexPrefix .. relatedId, sessionId)
+    end
   end
-  if credentialId then
-    redis.call('ZREM', ARGV[2] .. credentialId, sessionId)
-  end
+  redis.call('DEL', indexKey)
+  return deleted
 end
-redis.call('DEL', KEYS[1])
-return deleted
 `;
 
-const DELETE_CREDENTIAL_SESSIONS_SCRIPT = `
-local sessionIds = redis.call('ZRANGE', KEYS[1], 0, -1)
-local deleted = 0
-for _, sessionId in ipairs(sessionIds) do
-  local sessionKey = ARGV[1] .. sessionId
-  local memberId = redis.call('HGET', sessionKey, 'memberId')
-  if redis.call('DEL', sessionKey) == 1 then
-    deleted = deleted + 1
-  end
-  if memberId then
-    redis.call('ZREM', ARGV[2] .. memberId, sessionId)
-  end
+const DELETE_INDEXED_SESSIONS_SCRIPT = `${DELETE_INDEXED_SESSIONS_LUA}
+return deleteIndexedSessions(KEYS[1], ARGV[1], ARGV[2], ARGV[3])
+`;
+
+const MUTATE_RECORD_AND_DELETE_SESSIONS_SCRIPT = `${DELETE_INDEXED_SESSIONS_LUA}
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return -1
 end
-redis.call('DEL', KEYS[1])
-return deleted
+local deleteSessions = false
+if ARGV[1] == 'credential' then
+  redis.call('HSET', KEYS[1], 'status', 'revoked')
+  if not redis.call('HGET', KEYS[1], 'revokedAt') then
+    redis.call('HSET', KEYS[1], 'revokedAt', ARGV[3])
+  end
+  deleteSessions = true
+elseif ARGV[1] == 'member' then
+  redis.call('HSET', KEYS[1], 'status', ARGV[2], 'updatedAt', ARGV[3])
+  deleteSessions = ARGV[2] == 'suspended'
+else
+  return redis.error_reply('invalid identity mutation')
+end
+if not deleteSessions then
+  return 0
+end
+return deleteIndexedSessions(KEYS[2], ARGV[4], ARGV[5], ARGV[6])
 `;
 
 export class RedisIdentityRepository implements IdentityRepository {
@@ -84,8 +106,7 @@ export class RedisIdentityRepository implements IdentityRepository {
     requireSafeId('member ID', session.memberId);
     requireSafeId('credential ID', session.credentialId);
     requireSafeId('session digest', session.idDigest);
-    const ttlMs = session.expiresAt - credentialLastUsedAt;
-    if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
+    if (!Number.isSafeInteger(session.expiresAt) || session.expiresAt <= credentialLastUsedAt) {
       throw new Error('Session expiry must be later than creation');
     }
     const result = await this.redis.eval(
@@ -101,7 +122,6 @@ export class RedisIdentityRepository implements IdentityRepository {
       session.credentialId,
       session.expiresAt,
       session.idDigest,
-      ttlMs,
       credentialLastUsedAt,
     );
     return result === 1;
@@ -122,11 +142,12 @@ export class RedisIdentityRepository implements IdentityRepository {
   async deleteSessionsForCredential(credentialId: string): Promise<number> {
     requireSafeId('credential ID', credentialId);
     const result = await this.redis.eval(
-      DELETE_CREDENTIAL_SESSIONS_SCRIPT,
+      DELETE_INDEXED_SESSIONS_SCRIPT,
       1,
       this.credentialSessionsKey(credentialId),
       `${this.prefix}:session:`,
       `${this.prefix}:member-sessions:`,
+      'memberId',
     );
     return readRedisCount(result);
   }
@@ -134,11 +155,12 @@ export class RedisIdentityRepository implements IdentityRepository {
   async deleteSessionsForMember(memberId: string): Promise<number> {
     requireSafeId('member ID', memberId);
     const result = await this.redis.eval(
-      DELETE_MEMBER_SESSIONS_SCRIPT,
+      DELETE_INDEXED_SESSIONS_SCRIPT,
       1,
       this.memberSessionsKey(memberId),
       `${this.prefix}:session:`,
       `${this.prefix}:credential-sessions:`,
+      'credentialId',
     );
     return readRedisCount(result);
   }
@@ -198,6 +220,55 @@ export class RedisIdentityRepository implements IdentityRepository {
     transaction.hset(this.memberKey(member.id), encodeMember(member));
     transaction.sadd(`${this.prefix}:members`, member.id);
     assertTransaction(await transaction.exec());
+  }
+
+  async revokeCredential(
+    id: string,
+    revokedAt: number,
+  ): Promise<CredentialRevocationResult | undefined> {
+    requireSafeId('credential ID', id);
+    const result = await this.redis.eval(
+      MUTATE_RECORD_AND_DELETE_SESSIONS_SCRIPT,
+      2,
+      this.credentialKey(id),
+      this.credentialSessionsKey(id),
+      'credential',
+      '',
+      revokedAt,
+      `${this.prefix}:session:`,
+      `${this.prefix}:member-sessions:`,
+      'memberId',
+    );
+    const deletedSessions = readMutationCount(result);
+    if (deletedSessions === undefined) return undefined;
+    const credential = await this.getCredential(id);
+    if (!credential) throw new Error('Credential disappeared after revocation');
+    return { credential, deletedSessions };
+  }
+
+  async updateMemberStatus(
+    id: string,
+    status: MemberStatus,
+    updatedAt: number,
+  ): Promise<MemberStatusUpdateResult | undefined> {
+    requireSafeId('member ID', id);
+    const result = await this.redis.eval(
+      MUTATE_RECORD_AND_DELETE_SESSIONS_SCRIPT,
+      2,
+      this.memberKey(id),
+      this.memberSessionsKey(id),
+      'member',
+      status,
+      updatedAt,
+      `${this.prefix}:session:`,
+      `${this.prefix}:credential-sessions:`,
+      'credentialId',
+    );
+    const deletedSessions = readMutationCount(result);
+    if (deletedSessions === undefined) return undefined;
+    const member = await this.getMember(id);
+    if (!member) throw new Error('Member disappeared after status update');
+    return { deletedSessions, member };
   }
 
   private credentialKey(id: string): string {
@@ -324,4 +395,9 @@ function readRedisCount(value: unknown): number {
     throw new Error('Redis identity operation returned an invalid count');
   }
   return value;
+}
+
+function readMutationCount(value: unknown): number | undefined {
+  if (value === -1) return undefined;
+  return readRedisCount(value);
 }

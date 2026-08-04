@@ -113,6 +113,10 @@ describe('Redis identity repository', () => {
     await expect(repository.createSession(session, createdAt)).resolves.toBe(true);
     await expect(repository.getSession(session.idDigest)).resolves.toEqual(session);
     expect(await redis.pttl(`${prefix}:session:${session.idDigest}`)).toBeGreaterThan(55_000);
+    expect(await redis.pttl(`${prefix}:member-sessions:member-1`)).toBeGreaterThan(55_000);
+    expect(
+      await redis.pttl(`${prefix}:credential-sessions:${issued.credentialId}`),
+    ).toBeGreaterThan(55_000);
     await expect(
       redis.zscore(`${prefix}:member-sessions:member-1`, session.idDigest),
     ).resolves.toBe(String(session.expiresAt));
@@ -133,7 +137,7 @@ describe('Redis identity repository', () => {
     ).resolves.toBeNull();
   });
 
-  it('revokes sessions by credential and member while preserving unrelated devices', async () => {
+  it('atomically revokes credentials and suspends members with their indexed sessions', async () => {
     const prefix = `identity:test:${randomUUID()}`;
     const repository = new RedisIdentityRepository(redis, prefix);
     const first = issueAccessKey();
@@ -181,11 +185,61 @@ describe('Redis identity repository', () => {
       createdAt,
     );
 
-    await expect(repository.deleteSessionsForCredential(first.credentialId)).resolves.toBe(1);
+    await expect(
+      repository.revokeCredential(first.credentialId, createdAt + 1),
+    ).resolves.toMatchObject({
+      credential: { id: first.credentialId, status: 'revoked' },
+      deletedSessions: 1,
+    });
     await expect(repository.getSession('session-first')).resolves.toBeUndefined();
     await expect(repository.getSession('session-second')).resolves.toBeDefined();
-    await expect(repository.deleteSessionsForMember('member-1')).resolves.toBe(1);
+    await expect(
+      repository.updateMemberStatus('member-1', 'suspended', createdAt + 2),
+    ).resolves.toMatchObject({
+      deletedSessions: 1,
+      member: { id: 'member-1', status: 'suspended', updatedAt: createdAt + 2 },
+    });
     await expect(repository.getSession('session-second')).resolves.toBeUndefined();
+  });
+
+  it('expires member and credential indexes with their latest session', async () => {
+    const prefix = `identity:test:${randomUUID()}`;
+    const repository = new RedisIdentityRepository(redis, prefix);
+    const issued = issueAccessKey();
+    const createdAt = Date.now();
+    await repository.putMember({
+      createdAt,
+      displayName: '短会话成员',
+      id: 'member-short',
+      quotaProfileId: 'member',
+      status: 'active',
+      updatedAt: createdAt,
+    });
+    await repository.putCredential({
+      createdAt,
+      id: issued.credentialId,
+      label: '临时设备',
+      memberId: 'member-short',
+      secretDigest: issued.secretDigest,
+      status: 'active',
+    });
+    await repository.createSession(
+      {
+        createdAt,
+        credentialId: issued.credentialId,
+        expiresAt: createdAt + 250,
+        idDigest: 'session-short',
+        memberId: 'member-short',
+      },
+      createdAt,
+    );
+
+    expect(await redis.exists(`${prefix}:member-sessions:member-short`)).toBe(1);
+    expect(await redis.exists(`${prefix}:credential-sessions:${issued.credentialId}`)).toBe(1);
+    await delay(350);
+    expect(await redis.exists(`${prefix}:session:session-short`)).toBe(0);
+    expect(await redis.exists(`${prefix}:member-sessions:member-short`)).toBe(0);
+    expect(await redis.exists(`${prefix}:credential-sessions:${issued.credentialId}`)).toBe(0);
   });
 
   it('refuses session creation after a member or credential changes state', async () => {

@@ -18,4 +18,4 @@ Status: ready-for-human
 
 - 复用现有 Redis，不引入新数据库。
 - 已使用真实 Redis 7.4 验证成员/凭证索引、会话 TTL、原子创建和删除。
-- `identity-repository.acceptance.test.ts` 的 3 个场景通过。
+- `identity-repository.acceptance.test.ts` 的 5 个场景覆盖原子状态变更、索引 TTL 和批量撤销。

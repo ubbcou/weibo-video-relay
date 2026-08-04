@@ -1,5 +1,9 @@
-import type { AccessKeyCredential, Member, MemberSession } from './model.js';
-import type { IdentityRepository } from './repository.js';
+import type { AccessKeyCredential, Member, MemberSession, MemberStatus } from './model.js';
+import type {
+  CredentialRevocationResult,
+  IdentityRepository,
+  MemberStatusUpdateResult,
+} from './repository.js';
 
 export class MemoryIdentityRepository implements IdentityRepository {
   private readonly credentials = new Map<string, AccessKeyCredential>();
@@ -69,6 +73,42 @@ export class MemoryIdentityRepository implements IdentityRepository {
 
   async putMember(member: Member): Promise<void> {
     this.members.set(member.id, structuredClone(member));
+  }
+
+  async revokeCredential(
+    id: string,
+    revokedAt: number,
+  ): Promise<CredentialRevocationResult | undefined> {
+    const credential = this.credentials.get(id);
+    if (!credential) return undefined;
+    const revoked: AccessKeyCredential = {
+      ...credential,
+      revokedAt: credential.revokedAt ?? revokedAt,
+      status: 'revoked',
+    };
+    this.credentials.set(id, structuredClone(revoked));
+    return {
+      credential: structuredClone(revoked),
+      deletedSessions: this.deleteSessionsMatching((session) => session.credentialId === id),
+    };
+  }
+
+  async updateMemberStatus(
+    id: string,
+    status: MemberStatus,
+    updatedAt: number,
+  ): Promise<MemberStatusUpdateResult | undefined> {
+    const member = this.members.get(id);
+    if (!member) return undefined;
+    const updated = { ...member, status, updatedAt };
+    this.members.set(id, structuredClone(updated));
+    return {
+      deletedSessions:
+        status === 'suspended'
+          ? this.deleteSessionsMatching((session) => session.memberId === id)
+          : 0,
+      member: structuredClone(updated),
+    };
   }
 
   private deleteSessionsMatching(predicate: (session: MemberSession) => boolean): number {

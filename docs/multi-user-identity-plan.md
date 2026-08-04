@@ -157,6 +157,10 @@ DELETE /api/session
 
 成员生命周期不暴露在公网 HTTP 监听器上。root 控制的 `wb-identity` 命令通过生产 API 容器或其 Redis 网络执行：
 
+```bash
+sudo docker exec wb-ifnet-api-1 wb-identity <命令参数>
+```
+
 ```text
 wb-identity member create --name <显示名称> --profile member
 wb-identity member list

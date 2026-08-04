@@ -17,6 +17,8 @@ RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
   && pnpm --filter @ifnet/api build \
   && pnpm --filter @ifnet/worker build
 
+RUN install -m 755 infra/node/wb-identity /usr/local/bin/wb-identity
+
 RUN mkdir -p /data/downloads \
   && chown -R node:node /app /data/downloads
 
