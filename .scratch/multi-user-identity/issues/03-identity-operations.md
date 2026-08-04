@@ -1,6 +1,6 @@
 # 实现身份运维命令
 
-Status: ready-for-agent
+Status: ready-for-human
 
 ## Scope
 
@@ -17,3 +17,6 @@ Status: ready-for-agent
 ## Comments
 
 - 不增加公网管理接口。
+- 已实现成员、凭证和会话生命周期运维模块及可测试 CLI。
+- CLI 仅在凭证签发时展示完整访问密钥，列表和后续操作不输出密钥摘要。
+- `identity-administration.test.ts` 的 3 个场景通过。
