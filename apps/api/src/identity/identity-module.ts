@@ -1,7 +1,7 @@
-import { isIP } from 'node:net';
 import { randomBytes } from 'node:crypto';
 
 import { digestSecret, parseAccessKey, secretMatches } from './access-key.js';
+import { normalizeClientIp } from './client-ip.js';
 import type { MemberIdentity, RequestIdentity, VisitorIdentity } from './model.js';
 import type { IdentityRepository } from './repository.js';
 
@@ -165,14 +165,4 @@ function readCookie(cookieHeader: string | undefined, name: string): string | un
     .map((part) => part.trim())
     .find((part) => part.startsWith(`${name}=`))
     ?.slice(name.length + 1);
-}
-
-function normalizeClientIp(value: string): string {
-  const normalizedValue = value.toLowerCase();
-  const ip = normalizedValue.startsWith('::ffff:')
-    ? normalizedValue.slice('::ffff:'.length)
-    : normalizedValue;
-  if (isIP(ip) === 0) throw new Error(`Invalid client IP address: ${value}`);
-  if (isIP(ip) === 4) return ip;
-  return new URL(`http://[${ip}]/`).hostname.slice(1, -1);
 }

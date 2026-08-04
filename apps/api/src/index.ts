@@ -12,6 +12,9 @@ import { createStructuredLogger } from '@ifnet/observability';
 
 import { buildApp } from './app.js';
 import { createBullDownloadTaskService } from './download/task-service.js';
+import { createIdentityModule } from './identity/identity-module.js';
+import { RedisIdentityRepository } from './identity/redis-repository.js';
+import { createRedisSessionAttemptLimiter } from './identity/session-attempt-limiter.js';
 import { createRedisPreviewProtectionStore } from './preview/preview-protection.js';
 import { createProductionExternalServices } from './runtime/production-external-services.js';
 import { createPrivilegedQuotaPolicy } from './runtime/privileged-quota.js';
@@ -64,6 +67,7 @@ const app = buildApp({
     storagePressure,
   }),
   externalServices,
+  identity: createIdentityModule(new RedisIdentityRepository(redis)),
   downloadTasks,
   logIpSecret: previewTokenSecret,
   observability,
@@ -71,6 +75,7 @@ const app = buildApp({
     resolveRateLimits: privilegedQuota.resolvePreviewRateLimits,
   }),
   previewTokenSecret,
+  sessionAttemptLimiter: createRedisSessionAttemptLimiter(redis),
 });
 
 async function shutdown(signal: string): Promise<void> {

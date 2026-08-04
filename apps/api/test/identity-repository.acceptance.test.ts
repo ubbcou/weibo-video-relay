@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { issueAccessKey } from '../src/identity/access-key.js';
 import { RedisIdentityRepository } from '../src/identity/redis-repository.js';
+import { createRedisSessionAttemptLimiter } from '../src/identity/session-attempt-limiter.js';
 
 const execFileAsync = promisify(execFile);
 const containerName = `ifnet-identity-${randomUUID()}`;
@@ -293,5 +294,31 @@ describe('Redis identity repository', () => {
         300,
       ),
     ).resolves.toBe(false);
+  });
+
+  it('atomically limits session attempts by normalized source and globally', async () => {
+    const limiter = createRedisSessionAttemptLimiter(
+      redis,
+      `identity:test:${randomUUID()}:session-attempts`,
+      { globalLimit: 3, perIpLimit: 2 },
+    );
+    const now = Date.UTC(2026, 7, 4, 8);
+
+    await expect(limiter.consume('203.0.113.8', now)).resolves.toEqual({ allowed: true });
+    await expect(limiter.consume('203.0.113.8', now)).resolves.toEqual({ allowed: true });
+    await expect(limiter.consume('::ffff:203.0.113.8', now)).resolves.toEqual({
+      allowed: false,
+      limit: 'source',
+      retryAfterSeconds: 60,
+    });
+    await expect(limiter.consume('203.0.113.9', now)).resolves.toEqual({ allowed: true });
+    await expect(limiter.consume('203.0.113.10', now)).resolves.toEqual({
+      allowed: false,
+      limit: 'global',
+      retryAfterSeconds: 60,
+    });
+    await expect(limiter.consume('203.0.113.8', now + 60_000)).resolves.toEqual({
+      allowed: true,
+    });
   });
 });

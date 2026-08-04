@@ -63,7 +63,7 @@
 | `01-identity-domain`                  | 身份领域模型与模块接口 | ready-for-human | 无            |
 | `02-redis-identity-repository`        | Redis 身份仓储         | ready-for-human | 01            |
 | `03-identity-operations`              | 私有身份运维命令       | ready-for-human | 02            |
-| `04-session-http`                     | 浏览器会话 HTTP 接口   | ready-for-agent | 02            |
+| `04-session-http`                     | 浏览器会话 HTTP 接口   | ready-for-human | 02            |
 | `05-request-identity-and-usage`       | 请求身份与成员额度     | ready-for-agent | 04            |
 | `06-task-ownership-v2`                | 任务所有权 V2          | ready-for-agent | 05            |
 | `07-web-session-experience`           | 成员会话 Web 体验      | ready-for-agent | 05            |

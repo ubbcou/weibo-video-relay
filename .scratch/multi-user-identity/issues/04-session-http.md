@@ -1,6 +1,6 @@
 # 接入浏览器会话接口
 
-Status: ready-for-agent
+Status: ready-for-human
 
 ## Scope
 
@@ -31,3 +31,7 @@ Status: ready-for-agent
 
 - 不在 JavaScript 持久化访问密钥或会话秘密。
 - 本任务不修改额度、任务所有权或 Web 界面。
+- 已实现三个会话接口、同源校验、统一认证失败响应和来源 IP/全局双重限流。
+- 生产入口复用现有 Redis 创建身份仓储与原子登录尝试限制器。
+- `session-http.test.ts` 的 4 个路由场景通过；真实 Redis 身份验收的 6 个场景通过。
+- 全量 20 个测试文件、77 项测试，以及格式、类型、构建、Compose 和秘密扫描通过。

@@ -34,17 +34,25 @@ import {
   thumbnailTokenCookieName,
 } from './preview/thumbnail-proxy.js';
 import { PreviewTokenError, verifyPreviewToken } from './preview/preview-token.js';
+import type { IdentityModule } from './identity/identity-module.js';
+import { registerIdentitySessionRoutes } from './identity/session-http.js';
+import {
+  createMemorySessionAttemptLimiter,
+  type SessionAttemptLimiter,
+} from './identity/session-attempt-limiter.js';
 
 const TASK_COOKIE_MAX_AGE_SECONDS = 2 * 24 * 60 * 60;
 
 export interface AppDependencies {
   checkReadiness: () => Promise<ReadyHealthResponse['checks']>;
   externalServices: ExternalServices;
+  identity?: IdentityModule;
   logIpSecret?: string;
   observability?: StructuredLogger;
   downloadTasks?: DownloadTaskService;
   previewProtection?: PreviewProtectionStore;
   previewTokenSecret?: string;
+  sessionAttemptLimiter?: SessionAttemptLimiter;
 }
 
 export function buildApp(dependencies: AppDependencies): FastifyInstance {
@@ -56,6 +64,17 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
   const tokenSecret = dependencies.previewTokenSecret ?? 'development-preview-token-secret';
   const thumbnailProxy = createThumbnailProxy(dependencies.externalServices, tokenSecret);
   app.decorate('externalServices', dependencies.externalServices);
+
+  if (dependencies.identity) {
+    registerIdentitySessionRoutes(app, {
+      clientIpHash,
+      identity: dependencies.identity,
+      now: dependencies.externalServices.now,
+      observability,
+      sessionAttemptLimiter:
+        dependencies.sessionAttemptLimiter ?? createMemorySessionAttemptLimiter(),
+    });
+  }
 
   if (dependencies.downloadTasks) {
     app.addHook('onReady', async () => dependencies.downloadTasks?.start());
