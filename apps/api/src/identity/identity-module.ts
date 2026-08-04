@@ -68,7 +68,7 @@ export function createIdentityModule(
       }
       const sessionIdDigest = digestSecret(sessionSecret);
       const expiresAt = input.now + MEMBER_SESSION_TTL_SECONDS * 1_000;
-      await repository.createSession(
+      const stored = await repository.createSession(
         {
           createdAt: input.now,
           credentialId: credential.id,
@@ -78,6 +78,7 @@ export function createIdentityModule(
         },
         input.now,
       );
+      if (!stored) throw new InvalidCredentialError();
 
       return {
         identity: memberIdentity(member, normalizeClientIp(input.clientIp), sessionIdDigest),

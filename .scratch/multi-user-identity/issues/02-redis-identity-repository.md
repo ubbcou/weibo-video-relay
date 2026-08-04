@@ -1,6 +1,6 @@
 # 实现 Redis 身份仓储
 
-Status: ready-for-agent
+Status: ready-for-human
 
 ## Scope
 
@@ -17,3 +17,5 @@ Status: ready-for-agent
 ## Comments
 
 - 复用现有 Redis，不引入新数据库。
+- 已使用真实 Redis 7.4 验证成员/凭证索引、会话 TTL、原子创建和删除。
+- `identity-repository.acceptance.test.ts` 的 3 个场景通过。

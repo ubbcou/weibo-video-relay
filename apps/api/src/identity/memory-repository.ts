@@ -6,18 +6,36 @@ export class MemoryIdentityRepository implements IdentityRepository {
   private readonly members = new Map<string, Member>();
   private readonly sessions = new Map<string, MemberSession>();
 
-  async createSession(session: MemberSession, credentialLastUsedAt: number): Promise<void> {
+  async createSession(session: MemberSession, credentialLastUsedAt: number): Promise<boolean> {
     const credential = this.credentials.get(session.credentialId);
-    if (!credential) throw new Error('Cannot create a session for a missing credential');
+    const member = this.members.get(session.memberId);
+    if (
+      !credential ||
+      credential.status !== 'active' ||
+      credential.memberId !== session.memberId ||
+      !member ||
+      member.status !== 'active'
+    ) {
+      return false;
+    }
     this.sessions.set(session.idDigest, structuredClone(session));
     this.credentials.set(credential.id, {
       ...structuredClone(credential),
       lastUsedAt: credentialLastUsedAt,
     });
+    return true;
   }
 
   async deleteSession(idDigest: string): Promise<void> {
     this.sessions.delete(idDigest);
+  }
+
+  async deleteSessionsForCredential(credentialId: string): Promise<number> {
+    return this.deleteSessionsMatching((session) => session.credentialId === credentialId);
+  }
+
+  async deleteSessionsForMember(memberId: string): Promise<number> {
+    return this.deleteSessionsMatching((session) => session.memberId === memberId);
   }
 
   async getCredential(id: string): Promise<AccessKeyCredential | undefined> {
@@ -32,12 +50,35 @@ export class MemoryIdentityRepository implements IdentityRepository {
     return cloneOptional(this.sessions.get(idDigest));
   }
 
+  async listCredentials(memberId: string): Promise<AccessKeyCredential[]> {
+    return [...this.credentials.values()]
+      .filter((credential) => credential.memberId === memberId)
+      .map((credential) => structuredClone(credential))
+      .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
+  }
+
+  async listMembers(): Promise<Member[]> {
+    return [...this.members.values()]
+      .map((member) => structuredClone(member))
+      .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
+  }
+
   async putCredential(credential: AccessKeyCredential): Promise<void> {
     this.credentials.set(credential.id, structuredClone(credential));
   }
 
   async putMember(member: Member): Promise<void> {
     this.members.set(member.id, structuredClone(member));
+  }
+
+  private deleteSessionsMatching(predicate: (session: MemberSession) => boolean): number {
+    let deleted = 0;
+    for (const [idDigest, session] of this.sessions) {
+      if (!predicate(session)) continue;
+      this.sessions.delete(idDigest);
+      deleted += 1;
+    }
+    return deleted;
   }
 }
 
