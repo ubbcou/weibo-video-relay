@@ -1,6 +1,6 @@
 # 建立身份领域模型与模块接口
 
-Status: ready-for-agent
+Status: ready-for-human
 
 ## Scope
 
@@ -18,3 +18,6 @@ Status: ready-for-agent
 
 - 业务代码不应直接依赖 Redis 键结构。
 - 不在本任务中接入 Fastify 请求。
+- 已实现身份模型、访问密钥、会话模块和内存仓储。
+- `identity-module.test.ts` 的 5 个场景通过。
+- `pnpm --filter @ifnet/api typecheck` 与 `git diff --check` 通过。
