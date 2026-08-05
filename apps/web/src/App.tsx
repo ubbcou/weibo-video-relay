@@ -10,6 +10,8 @@ import {
   type PreviewErrorCode,
   type PreviewQuota,
   type PreviewSuccessResponse,
+  type SessionErrorResponse,
+  type SessionIdentityResponse,
 } from '@ifnet/contracts';
 import { Alert, Button, ConfigProvider, Input, Progress, Spin, type InputRef } from 'antd';
 
@@ -22,6 +24,26 @@ const VISIBLE_POLL_MS = 2_000;
 const HIDDEN_POLL_MS = 10_000;
 const MAX_POLL_MS = 60_000;
 const QUOTA_POLL_MS = 10_000;
+const SESSION_POLL_MS = 60_000;
+
+function useVisibilityPolling(callback: () => void | Promise<void>, intervalMs: number) {
+  useEffect(() => {
+    const refresh = () => void callback();
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+
+    refresh();
+    const timer = window.setInterval(refresh, intervalMs);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    window.addEventListener('focus', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [callback, intervalMs]);
+}
 
 type PreviewState =
   | { status: 'idle' }
@@ -32,8 +54,6 @@ type PreviewState =
 interface StoredTask {
   createdAt: number;
   taskId: string;
-  /** Migration-only credential written by versions before task cookies were introduced. */
-  taskToken?: string;
   title: string;
   videoId: string;
 }
@@ -44,6 +64,12 @@ type TaskState =
   | { message: string; status: 'error' }
   | { record: StoredTask; status: 'created' };
 
+type SessionState =
+  | { status: 'loading' }
+  | { status: 'unavailable' }
+  | { status: 'visitor' }
+  | { identity: Extract<SessionIdentityResponse, { kind: 'member' }>; status: 'member' };
+
 export function App() {
   const [url, setUrl] = useState('');
   const [urlError, setUrlError] = useState<string>();
@@ -51,6 +77,9 @@ export function App() {
   const [quota, setQuota] = useState<PreviewQuota>();
   const [downloadQuota, setDownloadQuota] = useState<DownloadQuota>();
   const [taskState, setTaskState] = useState<TaskState>({ status: 'idle' });
+  const [sessionState, setSessionState] = useState<SessionState>({ status: 'loading' });
+  const [sessionPanelOpen, setSessionPanelOpen] = useState(false);
+  const [sessionNotice, setSessionNotice] = useState<string>();
   const [storedTasks, setStoredTasks] = useState<StoredTask[]>(readStoredTasks);
   const [storageDay, setStorageDay] = useState(() => shanghaiDay(Date.now()));
   const urlInputRef = useRef<InputRef>(null);
@@ -65,24 +94,38 @@ export function App() {
     }
   }, []);
 
+  const refreshSession = useCallback(async () => {
+    try {
+      const response = await fetch('/api/session', { credentials: 'same-origin' });
+      if (!response.ok) {
+        setSessionState((current) =>
+          current.status === 'loading' ? { status: 'unavailable' } : current,
+        );
+        return;
+      }
+      const identity = (await response.json()) as SessionIdentityResponse;
+      setSessionState((current) => {
+        if (identity.kind === 'member') return { identity, status: 'member' };
+        if (current.status === 'member') {
+          setSessionNotice('个人会话已失效，请重新输入访问密钥。');
+          setSessionPanelOpen(true);
+          void refreshDownloadQuota();
+        }
+        return { status: 'visitor' };
+      });
+    } catch {
+      setSessionState((current) =>
+        current.status === 'loading' ? { status: 'unavailable' } : current,
+      );
+    }
+  }, [refreshDownloadQuota]);
+
   useEffect(() => {
     window.localStorage.setItem(TASK_STORAGE_KEY, JSON.stringify(storedTasks));
   }, [storedTasks]);
 
-  useEffect(() => {
-    void refreshDownloadQuota();
-    const timer = window.setInterval(() => void refreshDownloadQuota(), QUOTA_POLL_MS);
-    const refreshWhenVisible = () => {
-      if (document.visibilityState === 'visible') void refreshDownloadQuota();
-    };
-    document.addEventListener('visibilitychange', refreshWhenVisible);
-    window.addEventListener('focus', refreshDownloadQuota);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', refreshWhenVisible);
-      window.removeEventListener('focus', refreshDownloadQuota);
-    };
-  }, [refreshDownloadQuota]);
+  useVisibilityPolling(refreshDownloadQuota, QUOTA_POLL_MS);
+  useVisibilityPolling(refreshSession, SESSION_POLL_MS);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -105,12 +148,6 @@ export function App() {
       current.status === 'created' && current.record.taskId === taskId
         ? { status: 'idle' }
         : current,
-    );
-  }
-
-  function forgetLegacyTaskToken(taskId: string) {
-    setStoredTasks((current) =>
-      current.map((task) => (task.taskId === taskId ? withoutTaskToken(task) : task)),
     );
   }
 
@@ -236,6 +273,21 @@ export function App() {
           </a>
           <div className="masthead-actions">
             <span className="build-label">公开微博 · 公测版</span>
+            <button
+              aria-expanded={sessionPanelOpen}
+              aria-controls="identity-panel"
+              className={`identity-trigger${sessionState.status === 'member' ? ' is-member' : ''}`}
+              onClick={() => {
+                setSessionNotice(undefined);
+                setSessionPanelOpen((current) => !current);
+              }}
+              type="button"
+            >
+              <span aria-hidden="true" />
+              {sessionState.status === 'member'
+                ? `${sessionState.identity.displayName} · 已登录`
+                : '个人额度'}
+            </button>
             <a
               className="contact-link"
               href="mailto:ubbcou@outlook.com"
@@ -245,6 +297,29 @@ export function App() {
             </a>
           </div>
         </header>
+
+        {sessionPanelOpen ? (
+          <IdentityPanel
+            downloadQuota={downloadQuota}
+            onLogin={(identity) => {
+              setSessionState({ identity, status: 'member' });
+              setSessionNotice('个人额度已启用，切换网络后仍会保持当前成员身份。');
+              void refreshDownloadQuota();
+            }}
+            onLogout={() => {
+              setSessionState({ status: 'visitor' });
+              setSessionPanelOpen(false);
+              setSessionNotice('已退出个人额度，页面已恢复访客状态。');
+              void refreshDownloadQuota();
+            }}
+            sessionState={sessionState}
+          />
+        ) : null}
+        {sessionNotice ? (
+          <p className="session-notice" role="status">
+            {sessionNotice}
+          </p>
+        ) : null}
 
         <section className="preview-workspace" aria-labelledby="page-title">
           <div className="intro-panel">
@@ -336,7 +411,6 @@ export function App() {
                   <h3>{record.title}</h3>
                   <TrackedTask
                     onForget={() => forgetTask(record.taskId)}
-                    onLegacyTokenMigrated={() => forgetLegacyTaskToken(record.taskId)}
                     onQuotaChange={refreshDownloadQuota}
                     record={record}
                   />
@@ -385,6 +459,150 @@ export function App() {
       </main>
     </ConfigProvider>
   );
+}
+
+function IdentityPanel({
+  downloadQuota,
+  onLogin,
+  onLogout,
+  sessionState,
+}: {
+  downloadQuota: DownloadQuota | undefined;
+  onLogin: (identity: Extract<SessionIdentityResponse, { kind: 'member' }>) => void;
+  onLogout: () => void;
+  sessionState: SessionState;
+}) {
+  const [accessKey, setAccessKey] = useState('');
+  const [feedback, setFeedback] = useState<string>();
+  const [submitting, setSubmitting] = useState(false);
+
+  async function handleLogin(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitting) return;
+    const value = accessKey.trim();
+    if (!value) {
+      setFeedback('请输入受邀成员的访问密钥。');
+      return;
+    }
+
+    setFeedback(undefined);
+    setSubmitting(true);
+    try {
+      const response = await fetch('/api/sessions', {
+        body: JSON.stringify({ accessKey: value }),
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+      });
+      const result = (await response.json()) as SessionIdentityResponse | SessionErrorResponse;
+      if (!response.ok || 'error' in result) {
+        setFeedback(formatSessionError(result));
+        return;
+      }
+      if (result.kind !== 'member') {
+        setFeedback('登录未完成，请稍后重试。');
+        return;
+      }
+      setAccessKey('');
+      onLogin(result);
+    } catch {
+      setFeedback('暂时无法连接身份服务，请检查网络后重试。');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleLogout() {
+    if (submitting) return;
+    setFeedback(undefined);
+    setSubmitting(true);
+    try {
+      const response = await fetch('/api/session', {
+        credentials: 'same-origin',
+        method: 'DELETE',
+      });
+      if (!response.ok) {
+        setFeedback('退出未完成，请稍后重试。');
+        return;
+      }
+      setAccessKey('');
+      onLogout();
+    } catch {
+      setFeedback('暂时无法连接身份服务，请稍后重试。');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <section className="identity-panel" id="identity-panel" aria-label="个人额度">
+      <div className="identity-panel-heading">
+        <p>MEMBER PASS / 个人额度</p>
+        <span>会话由 HttpOnly Cookie 保持 30 天</span>
+      </div>
+      {sessionState.status === 'member' ? (
+        <div className="member-pass">
+          <div className="member-pass-name">
+            <span>当前成员</span>
+            <strong>{sessionState.identity.displayName}</strong>
+          </div>
+          <div className="member-pass-quota">
+            <span>成员额度</span>
+            <strong>
+              {downloadQuota ? `今日还可生成 ${downloadQuota.dailyRemaining} 次` : '正在读取额度'}
+            </strong>
+          </div>
+          <button disabled={submitting} onClick={() => void handleLogout()} type="button">
+            {submitting ? '正在退出…' : '退出'}
+          </button>
+        </div>
+      ) : (
+        <form className="access-key-form" onSubmit={handleLogin}>
+          <div>
+            <label htmlFor="member-access-key">访问密钥</label>
+            <span id="access-key-guidance">只用于本次登录，不会保存在浏览器存储中。</span>
+          </div>
+          <Input.Password
+            id="member-access-key"
+            aria-describedby="access-key-guidance"
+            autoComplete="off"
+            disabled={submitting || sessionState.status === 'loading'}
+            onChange={(event) => {
+              setAccessKey(event.target.value);
+              setFeedback(undefined);
+            }}
+            placeholder={
+              sessionState.status === 'unavailable' ? '身份服务暂不可用' : '粘贴访问密钥'
+            }
+            spellCheck={false}
+            status={feedback ? 'error' : undefined}
+            value={accessKey}
+            visibilityToggle={false}
+          />
+          <Button
+            disabled={sessionState.status === 'loading' || sessionState.status === 'unavailable'}
+            htmlType="submit"
+            loading={submitting}
+            type="primary"
+          >
+            启用个人额度
+          </Button>
+        </form>
+      )}
+      {feedback ? (
+        <p className="identity-feedback" role="alert">
+          {feedback}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
+function formatSessionError(result: SessionIdentityResponse | SessionErrorResponse): string {
+  if (!('error' in result)) return '登录未完成，请稍后重试。';
+  if (result.error.code === 'INVALID_CREDENTIAL') return '访问密钥无效，请检查后重试。';
+  if (result.error.code === 'SESSION_ATTEMPT_LIMIT') return '登录尝试过于频繁，请稍后重试。';
+  return '身份服务暂不可用，请稍后重试。';
 }
 
 function PreviewQuotaStatus({
@@ -619,7 +837,6 @@ function TaskAction({
   return (
     <TrackedTask
       onForget={() => onForgetTask(taskState.record.taskId)}
-      onLegacyTokenMigrated={() => undefined}
       onQuotaChange={onQuotaChange}
       record={taskState.record}
     />
@@ -640,12 +857,10 @@ function formatDownloadErrorMessage(result: DownloadApiErrorResponse): string {
 
 function TrackedTask({
   onForget,
-  onLegacyTokenMigrated,
   onQuotaChange,
   record,
 }: {
   onForget: () => void;
-  onLegacyTokenMigrated: () => void;
   onQuotaChange: () => Promise<void>;
   record: StoredTask;
 }) {
@@ -673,7 +888,6 @@ function TrackedTask({
     const timer = window.setTimeout(async () => {
       try {
         const response = await fetch(`/api/tasks/${record.taskId}`, {
-          headers: taskAuthorizationHeaders(record.taskToken),
           signal: abortController.signal,
         });
         const result = (await response.json()) as DownloadTaskResponse | DownloadApiErrorResponse;
@@ -682,7 +896,6 @@ function TrackedTask({
           return;
         }
         if (!response.ok || !('status' in result)) throw new Error('Task poll failed');
-        if (record.taskToken) onLegacyTokenMigrated();
         if (result.status === 'expired') {
           onForget();
           return;
@@ -699,7 +912,7 @@ function TrackedTask({
       window.clearTimeout(timer);
       abortController.abort();
     };
-  }, [consecutiveFailures, isVisible, onForget, onLegacyTokenMigrated, record, task, terminal]);
+  }, [consecutiveFailures, isVisible, onForget, record, task, terminal]);
 
   useEffect(() => {
     if (task?.status !== 'completed') return;
@@ -722,7 +935,6 @@ function TrackedTask({
     setActionError(undefined);
     try {
       const response = await fetch(`/api/tasks/${record.taskId}`, {
-        headers: taskAuthorizationHeaders(record.taskToken),
         method: 'DELETE',
       });
       const result = (await response.json()) as DownloadTaskResponse | DownloadApiErrorResponse;
@@ -916,10 +1128,9 @@ function readStoredTasks(): StoredTask[] {
 function tasksFromDay(tasks: StoredTask[], day: string): StoredTask[] {
   return tasks
     .filter((task) => shanghaiDay(task.createdAt) === day)
-    .map(({ createdAt, taskId, taskToken, title, videoId }) => ({
+    .map(({ createdAt, taskId, title, videoId }) => ({
       createdAt,
       taskId,
-      ...(taskToken ? { taskToken } : {}),
       title,
       videoId,
     }))
@@ -933,20 +1144,9 @@ function isStoredTask(value: unknown): value is StoredTask {
   return (
     typeof record.createdAt === 'number' &&
     typeof record.taskId === 'string' &&
-    (record.taskToken === undefined ||
-      (typeof record.taskToken === 'string' && /^[A-Za-z0-9_-]+$/.test(record.taskToken))) &&
     typeof record.title === 'string' &&
     typeof record.videoId === 'string'
   );
-}
-
-function taskAuthorizationHeaders(taskToken: string | undefined): HeadersInit | undefined {
-  return taskToken ? { authorization: `Bearer ${taskToken}` } : undefined;
-}
-
-function withoutTaskToken(task: StoredTask): StoredTask {
-  const { taskToken: _taskToken, ...safeTask } = task;
-  return safeTask;
 }
 
 function rememberTask(tasks: StoredTask[], task: StoredTask): StoredTask[] {

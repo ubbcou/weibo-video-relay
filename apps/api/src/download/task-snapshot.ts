@@ -98,6 +98,12 @@ export async function createJobSnapshot(input: {
   const maxAttempts = input.job.opts.attempts ?? DOWNLOAD_MAX_ATTEMPTS;
   const attemptsMade = input.job.attemptsMade + input.job.stalledCounter;
   const attempt = getAttempt(attemptsMade, maxAttempts);
+  if (input.state === 'unknown') {
+    const expiredTask = await readExpiredTask(input.redis, input.job.data.taskId);
+    if (expiredTask) {
+      return createExpiredSnapshot({ expiresAt: expiredTask.expiresAt, taskId: input.taskId });
+    }
+  }
   if (input.state === 'completed' && input.job.returnvalue) {
     const artifact = artifactFromJob(input.job)!;
     return createArtifactSnapshot({

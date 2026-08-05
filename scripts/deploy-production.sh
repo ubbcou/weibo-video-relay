@@ -23,6 +23,7 @@ deployment_mode=$(read_environment PRODUCTION_DEPLOYMENT_MODE)
 bind_address=$(read_environment APP_BIND_ADDRESS)
 port=$(read_environment APP_PORT)
 secret=$(read_environment PREVIEW_TOKEN_SECRET)
+visitor_subject_secret=$(read_environment VISITOR_SUBJECT_SECRET)
 deployment_mode=${deployment_mode:-standalone}
 
 case "$domain" in
@@ -68,6 +69,10 @@ case "$deployment_mode" in
 esac
 if [ "${#secret}" -lt 32 ] || [ "$secret" = replace-with-output-from-openssl-rand-base64-48 ]; then
   echo "PREVIEW_TOKEN_SECRET must be a generated secret of at least 32 characters" >&2
+  exit 1
+fi
+if [ "${#visitor_subject_secret}" -lt 32 ] || [ "$visitor_subject_secret" = replace-with-separate-output-from-openssl-rand-base64-48 ]; then
+  echo "VISITOR_SUBJECT_SECRET must be a separate stable secret of at least 32 characters" >&2
   exit 1
 fi
 

@@ -64,6 +64,9 @@ describe('Docker Compose degradation boundary', () => {
     expect(compose).toContain(
       'PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:?PREVIEW_TOKEN_SECRET is required}',
     );
+    expect(compose).toContain(
+      'VISITOR_SUBJECT_SECRET: ${VISITOR_SUBJECT_SECRET:?VISITOR_SUBJECT_SECRET is required}',
+    );
     expect(compose).toContain('certbot/certbot:v5.2.2');
     expect(compose).toContain('restart: unless-stopped');
     expect(compose).toContain('letsencrypt:/etc/letsencrypt');
@@ -93,6 +96,9 @@ describe('Docker Compose degradation boundary', () => {
     expect(compose).toContain(
       'PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:?PREVIEW_TOKEN_SECRET is required}',
     );
+    expect(compose).toContain(
+      'VISITOR_SUBJECT_SECRET: ${VISITOR_SUBJECT_SECRET:?VISITOR_SUBJECT_SECRET is required}',
+    );
     expect(innerNginx).toContain('proxy_set_header X-Forwarded-For $http_x_forwarded_for;');
     expect(innerNginx).toContain('location /protected-downloads/');
     expect(innerNginx).toContain('internal;');
@@ -112,6 +118,11 @@ describe('Docker Compose degradation boundary', () => {
     expect(backup).toContain('compose start redis');
     expect(backup).toContain('compose start api worker');
     expect(backup).toContain('wait_for_healthy "$service"');
+    expect(backup).toContain('identity-record-counts.txt');
+    expect(backup).toContain("count_identity_records 'identity:v1:member:*'");
+    expect(backup).toContain("count_identity_records 'identity:v1:credential:*'");
+    expect(backup).toContain("count_identity_records 'identity:v1:session:*'");
+    expect(backup).toContain('"$backup_directory/identity-record-counts.txt"');
     expect(backup).not.toContain('compose up -d >/dev/null 2>&1 || true');
   });
 });

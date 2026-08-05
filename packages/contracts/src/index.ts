@@ -8,6 +8,26 @@ export interface LiveHealthResponse {
   service: 'api';
 }
 
+export type SessionIdentityResponse =
+  | { kind: 'visitor' }
+  | {
+      displayName: string;
+      kind: 'member';
+      memberId: string;
+      quotaProfileId: string;
+    };
+
+export type SessionErrorCode =
+  'IDENTITY_UNAVAILABLE' | 'INVALID_CREDENTIAL' | 'INVALID_ORIGIN' | 'SESSION_ATTEMPT_LIMIT';
+
+export interface SessionErrorResponse {
+  error: {
+    code: SessionErrorCode;
+    message: string;
+    retryAfterSeconds?: number;
+  };
+}
+
 export interface ReadyHealthResponse {
   status: 'ready' | 'not_ready';
   checks: {
@@ -104,7 +124,7 @@ export type DownloadErrorCode =
   | 'TASK_CANCELLATION_PENDING'
   | 'TASK_MINUTE_LIMIT'
   | 'TASK_DAILY_LIMIT'
-  | 'TASK_IP_QUEUE_LIMIT'
+  | 'TASK_SUBJECT_QUEUE_LIMIT'
   | 'DOWNLOAD_QUEUE_FULL'
   | 'DOWNLOAD_GLOBAL_BYTES_LIMIT'
   | 'DOWNLOAD_DISK_PRESSURE'
@@ -199,8 +219,9 @@ export function millisecondsUntilNextShanghaiDay(now: number): number {
 }
 
 export interface DownloadJobData {
-  clientIp: string;
+  authorizationVersion: 2;
   createdAt: number;
+  ownerSubject: string;
   preview: {
     estimatedBytes: number | null;
     formatId: string;

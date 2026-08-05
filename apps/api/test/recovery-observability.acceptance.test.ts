@@ -10,6 +10,9 @@ import { DOWNLOAD_PROCESS_KEY_PREFIX } from '@ifnet/contracts';
 import { createRedisDownloadAccountingStore } from '@ifnet/download-accounting';
 import { createStructuredLogger } from '@ifnet/observability';
 
+import { createIdentityAdministration } from '../src/identity/administration.js';
+import { createIdentityModule } from '../src/identity/identity-module.js';
+import { RedisIdentityRepository } from '../src/identity/redis-repository.js';
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
 import {
@@ -31,6 +34,7 @@ describe('restart recovery and observability', () => {
     const processLog = join(tmpdir(), `ifnet-recovery-${Date.now()}.log`);
     const externalServices = createExternalServices();
     const harness = await createHttpHarness({
+      createIdentity: (redis) => createIdentityModule(new RedisIdentityRepository(redis)),
       externalServices,
       redisPersistence: true,
       workerEnvironment: {
@@ -40,6 +44,44 @@ describe('restart recovery and observability', () => {
       },
     });
     harnesses.push(harness);
+
+    const identityRedis = new Redis(harness.redisUrl, { maxRetriesPerRequest: 1 });
+    identityRedis.on('error', () => undefined);
+    const administration = createIdentityAdministration(new RedisIdentityRepository(identityRedis));
+    const identityNow = externalServices.now();
+    const member = await administration.createMember({
+      displayName: '恢复验收成员',
+      now: identityNow,
+    });
+    const activeCredential = await administration.issueCredential({
+      label: '保留会话设备',
+      memberId: member.id,
+      now: identityNow,
+    });
+    const revokedCredential = await administration.issueCredential({
+      label: '已撤销设备',
+      memberId: member.id,
+      now: identityNow,
+    });
+    const suspendedMember = await administration.createMember({
+      displayName: '已停用成员',
+      now: identityNow,
+    });
+    const suspendedCredential = await administration.issueCredential({
+      label: '停用前设备',
+      memberId: suspendedMember.id,
+      now: identityNow,
+    });
+    const createdSession = await harness.app.inject({
+      headers: writeSessionHeaders('203.0.113.90'),
+      method: 'POST',
+      payload: { accessKey: activeCredential.accessKey },
+      url: '/api/sessions',
+    });
+    expect(createdSession.statusCode).toBe(201);
+    const memberCookie = requireCookie(createdSession.headers['set-cookie']);
+    await administration.revokeCredential(revokedCredential.credential.id, identityNow + 1);
+    await administration.setMemberStatus(suspendedMember.id, 'suspended', identityNow + 2);
 
     const completed = await createTask(harness, '203.0.113.101', 'persistent-completed');
     await waitForStatus(harness, completed, '203.0.113.101', 'completed');
@@ -71,16 +113,44 @@ describe('restart recovery and observability', () => {
       ).json(),
     ).toMatchObject({ dailyRemaining: 4 });
 
-    const redis = new Redis(harness.redisUrl, { maxRetriesPerRequest: 1 });
-    redis.on('error', () => undefined);
+    const restoredSession = await restartedApi.inject({
+      headers: { cookie: memberCookie, 'x-forwarded-for': '198.51.100.90' },
+      method: 'GET',
+      url: '/api/session',
+    });
+    expect(restoredSession.json()).toMatchObject({
+      displayName: '恢复验收成员',
+      kind: 'member',
+      memberId: member.id,
+    });
+    for (const [accessKey, clientIp] of [
+      [revokedCredential.accessKey, '203.0.113.91'],
+      [suspendedCredential.accessKey, '203.0.113.92'],
+    ] as const) {
+      const rejected = await restartedApi.inject({
+        headers: writeSessionHeaders(clientIp),
+        method: 'POST',
+        payload: { accessKey },
+        url: '/api/sessions',
+      });
+      expect(rejected.statusCode).toBe(401);
+      expect(rejected.json()).toEqual({
+        error: { code: 'INVALID_CREDENTIAL', message: '访问密钥无效。' },
+      });
+    }
     try {
-      expect(await redis.config('GET', 'appendonly')).toEqual(['appendonly', 'yes']);
+      expect(await identityRedis.config('GET', 'appendonly')).toEqual(['appendonly', 'yes']);
     } finally {
-      await redis.quit().catch(() => redis.disconnect());
+      await identityRedis.quit().catch(() => identityRedis.disconnect());
     }
 
     await harness.restartWorker().catch((error: unknown) => {
       throw new Error('Worker restart step failed', { cause: error });
+    });
+    await vi.waitFor(async () => {
+      expect(
+        (await restartedApi.inject({ method: 'GET', url: '/api/health/ready' })).statusCode,
+      ).toBe(200);
     });
     await waitForStatusFrom(restartedApi, queued, '203.0.113.102', 'completed');
     const download = await restartedApi.inject({
@@ -230,11 +300,11 @@ describe('restart recovery and observability', () => {
     try {
       const admission = await accounting.admit({
         cacheKey: 'legacy-lock:mp4',
-        clientIp: '203.0.113.105',
         estimatedBytes: 120 * 1024 ** 2,
         now: Date.now(),
         pendingExpiresAt: Date.now() + 30_000,
         taskId,
+        usageSubject: '203.0.113.105',
       });
       expect(admission.allowed).toBe(true);
       expect(
@@ -268,6 +338,21 @@ describe('restart recovery and observability', () => {
     }
   });
 });
+
+function writeSessionHeaders(clientIp: string) {
+  return {
+    host: 'wb.ifnet.top',
+    origin: 'https://wb.ifnet.top',
+    'x-forwarded-for': clientIp,
+    'x-forwarded-proto': 'https',
+  };
+}
+
+function requireCookie(value: number | string | string[] | undefined): string {
+  const setCookie = Array.isArray(value) ? value[0] : value;
+  if (typeof setCookie !== 'string') throw new Error('Expected member session cookie');
+  return setCookie.split(';', 1)[0] ?? '';
+}
 
 function createExternalServices() {
   return createSuccessfulExternalServices({

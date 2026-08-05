@@ -78,6 +78,20 @@ describe('production deployment workflow', () => {
     expect(verifyJob).toContain('run: pnpm secrets:scan');
     expect(verifyJob).toContain("SECRET_SCAN_TIMEOUT_MS: '300000'");
   });
+
+  it('installs and smoke-tests the private identity command in the application image', async () => {
+    const [workflow, dockerfile, wrapper] = await Promise.all([
+      readWorkflow(),
+      readFile(new URL('../../../infra/node/Dockerfile', import.meta.url), 'utf8'),
+      readFile(new URL('../../../infra/node/wb-identity', import.meta.url), 'utf8'),
+    ]);
+
+    expect(dockerfile).toContain(
+      'install -m 755 infra/node/wb-identity /usr/local/bin/wb-identity',
+    );
+    expect(wrapper).toContain('node /app/apps/api/dist/identity-cli.js "$@"');
+    expect(workflow).toContain('run: sh scripts/smoke-application-image.sh');
+  });
 });
 
 async function readWorkflow(): Promise<string> {

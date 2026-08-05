@@ -23,6 +23,7 @@ import {
   type AdmissionDecision,
   type DownloadAccountingStore,
   type DownloadQuota,
+  type DownloadRateLimits,
   type ReusableArtifact,
 } from '@ifnet/download-accounting';
 import {
@@ -63,9 +64,13 @@ import {
   resolveReusedArtifact,
 } from './task-snapshot.js';
 import {
-  createTaskAuthorizationHash,
+  createTaskAuthorization,
+  parseStoredTaskAuthorization,
+  readTaskOwnerSubject,
   taskAuthorizationMatches,
   timingSafeDigestEqual,
+  type PresentedTaskAuthorization,
+  type StoredTaskAuthorization,
 } from './task-authorization.js';
 
 export type CreatedDownloadTask = CreateDownloadTaskResponse & { taskToken: string };
@@ -79,8 +84,8 @@ export interface AuthorizedDownload {
 }
 
 interface TaskAuthorizationInput {
-  clientIp: string;
   now: number;
+  ownerSubject: string;
   taskId: string;
   taskToken: string;
 }
@@ -92,11 +97,17 @@ export interface DownloadTaskService {
     input: TaskAuthorizationInput,
   ) => Promise<DownloadTaskSnapshot | 'cancellation-pending' | 'not-cancellable' | null>;
   createTask: (input: {
-    clientIp: string;
     now: number;
+    ownerSubject: string;
     preview: PreviewTokenPayload;
+    rateLimits?: DownloadRateLimits;
+    usageSubject: string;
   }) => Promise<CreatedDownloadTask>;
-  getQuota: (input: { clientIp: string; now: number }) => Promise<DownloadQuota>;
+  getQuota: (input: {
+    now: number;
+    rateLimits?: DownloadRateLimits;
+    usageSubject: string;
+  }) => Promise<DownloadQuota>;
   getTask: (input: TaskAuthorizationInput) => Promise<DownloadTaskSnapshot | null>;
   start: () => Promise<void>;
 }
@@ -337,12 +348,19 @@ export function createBullDownloadTaskService(
       }
       return cancelledSnapshotFromJob(job);
     },
-    createTask: async ({ clientIp, now, preview }) => {
+    createTask: async ({ now, ownerSubject, preview, rateLimits, usageSubject }) => {
       await reconcileExpiredAdmissions();
       const pressure = await inspectStoragePressure?.();
       if (pressure && pressure.level !== 'normal') {
         if (pressure.level === 'paused') await reconcileFiles();
-        const quota = await quotaWithStorage(accounting, clientIp, now, pressure);
+        const quota = await quotaWithStorage(
+          accounting,
+          usageSubject,
+          now,
+          pressure,
+          undefined,
+          rateLimits,
+        );
         throw new DownloadAdmissionError({
           allowed: false,
           limit: 'disk_pressure',
@@ -355,20 +373,28 @@ export function createBullDownloadTaskService(
       const { expiresAt: _previewExpiresAt, ...trustedPreview } = preview;
       const admission = await accounting.admit({
         cacheKey: `${preview.videoId}:${preview.formatId}`,
-        clientIp,
         estimatedBytes: preview.estimatedBytes,
         now,
         pendingExpiresAt: Date.now() + DOWNLOAD_ADMISSION_LEASE_MS,
+        rateLimits,
         taskId,
+        usageSubject,
       });
       if (!admission.allowed) throw new DownloadAdmissionError(admission);
       let quota = pressure
-        ? await quotaWithStorage(accounting, clientIp, now, pressure, admission.quota)
+        ? await quotaWithStorage(
+            accounting,
+            usageSubject,
+            now,
+            pressure,
+            admission.quota,
+            rateLimits,
+          )
         : admission.quota;
       if (admission.artifact || admission.reuseSourceTaskId) {
         const reusedTask: ReusedTaskRecord = {
           artifact: admission.artifact,
-          authorizationHash: createTaskAuthorizationHash(clientIp, hashTaskToken(taskToken)),
+          ...createTaskAuthorization(ownerSubject, hashTaskToken(taskToken)),
           cancelled: false,
           createdAt: now,
           sourceTaskId: admission.artifact?.storageTaskId ?? admission.reuseSourceTaskId!,
@@ -400,9 +426,11 @@ export function createBullDownloadTaskService(
         await accounting.rollbackAdmission(taskId);
         quota = await quotaWithStorage(
           accounting,
-          clientIp,
+          usageSubject,
           now,
           pressure ?? normalStoragePressure(now),
+          undefined,
+          rateLimits,
         );
         throw new DownloadAdmissionError({
           allowed: false,
@@ -415,8 +443,9 @@ export function createBullDownloadTaskService(
         await queue.add(
           'download',
           {
-            clientIp,
+            authorizationVersion: 2,
             createdAt: now,
+            ownerSubject,
             preview: trustedPreview,
             reusedArtifact: admission.artifact,
             taskId,
@@ -446,18 +475,32 @@ export function createBullDownloadTaskService(
         await accounting.commitAdmission(taskId);
       }
       quota = pressure
-        ? await quotaWithStorage(accounting, clientIp, now, pressure, admission.quota)
+        ? await quotaWithStorage(
+            accounting,
+            usageSubject,
+            now,
+            pressure,
+            admission.quota,
+            rateLimits,
+          )
         : admission.quota;
       return { quota, status: 'queued', taskId, taskToken };
     },
     getQuota: async (input) => {
       await reconcileExpiredAdmissions();
       const [quota, pressure] = await Promise.all([
-        accounting.getQuota(input.clientIp, input.now),
+        accounting.getQuota(input.usageSubject, input.now, input.rateLimits),
         inspectStoragePressure?.(),
       ]);
       return pressure
-        ? quotaWithStorage(accounting, input.clientIp, input.now, pressure, quota)
+        ? quotaWithStorage(
+            accounting,
+            input.usageSubject,
+            input.now,
+            pressure,
+            quota,
+            input.rateLimits,
+          )
         : quota;
     },
     getTask: async (input) => {
@@ -489,11 +532,7 @@ export function createBullDownloadTaskService(
         }
         const expiredTask = await readExpiredTask(redis, input.taskId);
         return expiredTask &&
-          expiredTaskAuthorizationMatches(
-            expiredTask,
-            input.clientIp,
-            hashTaskToken(input.taskToken),
-          )
+          expiredTaskAuthorizationMatches(expiredTask, presentedTaskAuthorization(input))
           ? createExpiredSnapshot({
               expiresAt: expiredTask.expiresAt,
               taskId: input.taskId,
@@ -570,13 +609,14 @@ export function createBullDownloadTaskService(
 
 async function quotaWithStorage(
   accounting: DownloadAccountingStore,
-  clientIp: string,
+  usageSubject: string,
   now: number,
   pressure: StoragePressureSnapshot,
   quota?: DownloadQuota,
+  rateLimits?: DownloadRateLimits,
 ): Promise<DownloadQuota> {
   const [base, capacity] = await Promise.all([
-    quota ?? accounting.getQuota(clientIp, now),
+    quota ?? accounting.getQuota(usageSubject, now, rateLimits),
     accounting.getStorageCapacity(pressure.directoryBytes),
   ]);
   return {
@@ -600,14 +640,7 @@ async function getAuthorizedReusedTask(
   input: TaskAuthorizationInput,
 ): Promise<ReusedTaskRecord | null> {
   const task = await readReusedTask(redis, input.taskId);
-  if (
-    !task ||
-    !taskAuthorizationMatches(
-      task.authorizationHash,
-      input.clientIp,
-      hashTaskToken(input.taskToken),
-    )
-  ) {
+  if (!task || !taskAuthorizationMatches(task, presentedTaskAuthorization(input))) {
     return null;
   }
   return task;
@@ -637,9 +670,8 @@ async function acknowledgeCancellation(redis: Redis, taskId: string): Promise<vo
   await redis.set(`${DOWNLOAD_CANCEL_ACK_KEY_PREFIX}${taskId}`, '1', 'EX', 60);
 }
 
-interface CancellationRecord {
+interface CancellationRecord extends StoredTaskAuthorization {
   attemptsMade: number;
-  authorizationHash: string;
   taskId: string;
 }
 
@@ -654,7 +686,7 @@ function ownerCancellationKey(taskId: string): string {
 function createCancellationRecord(data: DownloadJobData, attemptsMade: number): CancellationRecord {
   return {
     attemptsMade,
-    authorizationHash: createTaskAuthorizationHash(data.clientIp, data.tokenHash),
+    ...createTaskAuthorization(data.ownerSubject, data.tokenHash),
     taskId: data.taskId,
   };
 }
@@ -681,26 +713,19 @@ async function getAuthorizedCancellationAtKey(
   const raw = await redis.get(key);
   if (!raw) return null;
   try {
-    const record = JSON.parse(raw) as Partial<CancellationRecord> & {
-      clientIp?: string;
-      tokenHash?: string;
-    };
-    const authorized =
-      typeof record.authorizationHash === 'string'
-        ? taskAuthorizationMatches(
-            record.authorizationHash,
-            input.clientIp,
-            hashTaskToken(input.taskToken),
-          )
-        : record.clientIp === input.clientIp &&
-          typeof record.tokenHash === 'string' &&
-          taskTokensMatch(record.tokenHash, input.taskToken);
-    if (record.taskId !== input.taskId || typeof record.attemptsMade !== 'number' || !authorized) {
+    const record = JSON.parse(raw) as Partial<CancellationRecord>;
+    const authorization = parseStoredTaskAuthorization(record);
+    if (
+      record.taskId !== input.taskId ||
+      typeof record.attemptsMade !== 'number' ||
+      !authorization ||
+      !taskAuthorizationMatches(authorization, presentedTaskAuthorization(input))
+    ) {
       return null;
     }
     return {
       attemptsMade: record.attemptsMade,
-      authorizationHash: record.authorizationHash ?? '',
+      ...authorization,
       taskId: record.taskId,
     };
   } catch {
@@ -721,12 +746,14 @@ async function getAuthorizedJob(
   input: TaskAuthorizationInput,
 ): Promise<Job<DownloadJobData, DownloadJobResult, 'download'> | null> {
   const job = await queue.getJob(input.taskId);
-  if (
-    !job ||
-    job.data.clientIp !== input.clientIp ||
-    !taskTokensMatch(job.data.tokenHash, input.taskToken)
-  ) {
-    return null;
-  }
+  if (!job || !taskTokensMatch(job.data.tokenHash, input.taskToken)) return null;
+  if (readTaskOwnerSubject(job.data) !== input.ownerSubject) return null;
   return job;
+}
+
+function presentedTaskAuthorization(input: TaskAuthorizationInput): PresentedTaskAuthorization {
+  return {
+    ownerSubject: input.ownerSubject,
+    tokenHash: hashTaskToken(input.taskToken),
+  };
 }

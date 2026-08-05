@@ -23,7 +23,7 @@ export interface PreviewRateLimits {
 }
 
 export interface PreviewProtectionOptions {
-  resolveRateLimits?: (clientIp: string) => PreviewRateLimits | undefined;
+  resolveRateLimits?: (usageSubject: string) => PreviewRateLimits | undefined;
 }
 
 const CONSUME_QUOTA_SCRIPT = `
@@ -61,7 +61,11 @@ export interface QuotaDecision {
 }
 
 export interface PreviewProtectionStore {
-  consumeQuota(clientIp: string, now: number): Promise<QuotaDecision>;
+  consumeQuota(
+    usageSubject: string,
+    now: number,
+    rateLimits?: PreviewRateLimits,
+  ): Promise<QuotaDecision>;
   getCachedPreview(cacheKey: string, now: number): Promise<CachedPreview | undefined>;
   releaseResolution(cacheKey: string, leaseId: string): Promise<void>;
   setCachedPreview(cacheKey: string, preview: CachedPreview, expiresAt: number): Promise<void>;
@@ -93,11 +97,11 @@ export function createMemoryPreviewProtectionStore(
   const activeResolutions = new Map<string, { cacheKey: string; expiresAt: number }>();
 
   return {
-    async consumeQuota(clientIp, now) {
+    async consumeQuota(usageSubject, now, configuredRateLimits) {
       const window = quotaWindowAt(now);
-      const rateLimits = resolveRateLimits(options, clientIp);
-      const minute = currentCounter(minuteCounters, clientIp, window.minute);
-      const daily = currentCounter(dailyCounters, clientIp, window.day);
+      const rateLimits = configuredRateLimits ?? resolveRateLimits(options, usageSubject);
+      const minute = currentCounter(minuteCounters, usageSubject, window.minute);
+      const daily = currentCounter(dailyCounters, usageSubject, window.day);
 
       if (minute.count >= rateLimits.minuteLimit) {
         return rejectedQuotaDecision('minute', minute.count, daily.count, window, now, rateLimits);
@@ -157,15 +161,15 @@ export function createRedisPreviewProtectionStore(
   const lockKeyFor = (cacheKey: string) => `${prefix}:lock:${hashed(cacheKey)}`;
 
   return {
-    async consumeQuota(clientIp, now) {
+    async consumeQuota(usageSubject, now, configuredRateLimits) {
       const window = quotaWindowAt(now);
-      const clientKey = hashed(clientIp);
-      const rateLimits = resolveRateLimits(options, clientIp);
+      const subjectKey = hashed(usageSubject);
+      const rateLimits = configuredRateLimits ?? resolveRateLimits(options, usageSubject);
       const raw = await redis.eval(
         CONSUME_QUOTA_SCRIPT,
         2,
-        `${prefix}:quota:minute:${clientKey}:${window.minute}`,
-        `${prefix}:quota:daily:${clientKey}:${window.day}`,
+        `${prefix}:quota:minute:${subjectKey}:${window.minute}`,
+        `${prefix}:quota:daily:${subjectKey}:${window.day}`,
         rateLimits.minuteLimit,
         rateLimits.dailyLimit,
         COUNTER_CLEANUP_SECONDS,
@@ -279,9 +283,12 @@ function createQuota(
   };
 }
 
-function resolveRateLimits(options: PreviewProtectionOptions, clientIp: string): PreviewRateLimits {
+function resolveRateLimits(
+  options: PreviewProtectionOptions,
+  usageSubject: string,
+): PreviewRateLimits {
   return (
-    options.resolveRateLimits?.(clientIp) ?? {
+    options.resolveRateLimits?.(usageSubject) ?? {
       dailyLimit: DAILY_LIMIT,
       minuteLimit: MINUTE_LIMIT,
     }

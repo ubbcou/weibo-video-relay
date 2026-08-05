@@ -36,6 +36,7 @@ services:
   api:
     environment:
       PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:?PREVIEW_TOKEN_SECRET is required}
+      VISITOR_SUBJECT_SECRET: ${VISITOR_SUBJECT_SECRET:?VISITOR_SUBJECT_SECRET is required}
 
   certbot-renew:
     image: certbot/certbot:v5.2.2

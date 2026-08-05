@@ -12,6 +12,9 @@ import { createStructuredLogger } from '@ifnet/observability';
 
 import { buildApp } from './app.js';
 import { createBullDownloadTaskService } from './download/task-service.js';
+import { createIdentityModule } from './identity/identity-module.js';
+import { RedisIdentityRepository } from './identity/redis-repository.js';
+import { createRedisSessionAttemptLimiter } from './identity/session-attempt-limiter.js';
 import { createRedisPreviewProtectionStore } from './preview/preview-protection.js';
 import { createProductionExternalServices } from './runtime/production-external-services.js';
 import { createPrivilegedQuotaPolicy } from './runtime/privileged-quota.js';
@@ -25,6 +28,8 @@ const heartbeatKey = process.env.WORKER_HEARTBEAT_KEY ?? 'worker:heartbeat';
 const heartbeatMaxAgeMs = Number(process.env.WORKER_HEARTBEAT_MAX_AGE_MS ?? '15000');
 const previewTokenSecret =
   process.env.PREVIEW_TOKEN_SECRET || randomBytes(32).toString('base64url');
+const visitorSubjectSecret =
+  process.env.VISITOR_SUBJECT_SECRET || randomBytes(32).toString('base64url');
 const privilegedQuota = createPrivilegedQuotaPolicy(process.env);
 const observability = createStructuredLogger({ service: 'api' });
 
@@ -43,9 +48,7 @@ const storagePressure = createStoragePressureInspector(downloadsDirectory, exter
   pauseUsedPercent: parseOptionalPositiveNumber(process.env.DISK_PAUSE_USED_PERCENT),
   rejectUsedPercent: parseOptionalPositiveNumber(process.env.DISK_REJECT_USED_PERCENT),
 });
-const accounting = createRedisDownloadAccountingStore(redis, 'download-accounting', {
-  resolveRateLimits: privilegedQuota.resolveDownloadRateLimits,
-});
+const accounting = createRedisDownloadAccountingStore(redis, 'download-accounting');
 const downloadTasks = createBullDownloadTaskService(redis, {
   accounting,
   downloadsDirectory,
@@ -64,13 +67,17 @@ const app = buildApp({
     storagePressure,
   }),
   externalServices,
+  identity: createIdentityModule(new RedisIdentityRepository(redis), {
+    visitorSubjectSecret,
+  }),
   downloadTasks,
   logIpSecret: previewTokenSecret,
   observability,
-  previewProtection: createRedisPreviewProtectionStore(redis, 'preview-protection', {
-    resolveRateLimits: privilegedQuota.resolvePreviewRateLimits,
-  }),
+  previewProtection: createRedisPreviewProtectionStore(redis, 'preview-protection'),
   previewTokenSecret,
+  quotaPolicy: privilegedQuota,
+  sessionAttemptLimiter: createRedisSessionAttemptLimiter(redis),
+  visitorSubjectSecret,
 });
 
 async function shutdown(signal: string): Promise<void> {

@@ -22,8 +22,10 @@ import type { StructuredLogger } from '@ifnet/observability';
 
 import { buildApp } from '../../src/app.js';
 import { createBullDownloadTaskService } from '../../src/download/task-service.js';
+import type { IdentityModule } from '../../src/identity/identity-module.js';
 import { createRedisPreviewProtectionStore } from '../../src/preview/preview-protection.js';
 import type { ExternalServices } from '../../src/runtime/external-services.js';
+import type { QuotaPolicy } from '../../src/runtime/privileged-quota.js';
 import { createReadinessCheck } from '../../src/runtime/readiness.js';
 
 const execFileAsync = promisify(execFile);
@@ -32,9 +34,12 @@ const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 export interface HttpHarnessOptions {
   cleanupIntervalMs?: number;
   createDownloadAccounting?: (redis: Redis) => DownloadAccountingStore;
+  createIdentity?: (redis: Redis) => IdentityModule;
   externalServices: ExternalServices;
+  identity?: IdentityModule;
   observability?: StructuredLogger;
   pressureCheckIntervalMs?: number;
+  quotaPolicy?: QuotaPolicy;
   redisPersistence?: boolean;
   storagePressure?: StoragePressureInspector;
   workerEnvironment?: Readonly<Record<string, string>>;
@@ -208,6 +213,7 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
         storagePressure,
       }),
       externalServices,
+      identity: options.createIdentity?.(client) ?? options.identity,
       observability: options.observability,
       downloadTasks: createBullDownloadTaskService(client, {
         accounting,
@@ -220,6 +226,7 @@ export async function createHttpHarness(options: HttpHarnessOptions): Promise<Ht
       }),
       previewProtection: createRedisPreviewProtectionStore(client),
       previewTokenSecret: 'test-preview-token-secret',
+      quotaPolicy: options.quotaPolicy,
     });
   };
 

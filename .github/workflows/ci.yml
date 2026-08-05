@@ -51,6 +51,9 @@ jobs:
       - name: Build applications
         run: pnpm build
 
+      - name: Smoke test application image tools
+        run: sh scripts/smoke-application-image.sh
+
       - name: Validate Docker Compose
         run: pnpm compose:check
 
