@@ -457,7 +457,7 @@ describe('download usage quotas', () => {
     });
   });
 
-  it('atomically limits each IP to two queued tasks and the global queue to fifty', async () => {
+  it('atomically limits each usage subject to two queued tasks and the global queue to fifty', async () => {
     const now = Date.now();
     const harness = await createHttpHarness({
       externalServices: createSuccessfulExternalServices({
@@ -505,10 +505,12 @@ describe('download usage quotas', () => {
       '203.0.113.61',
       'https://weibo.com/tv/show/1034:limited',
     );
-    const ipLimited = await createTask(harness, limitedPreview, '203.0.113.61');
-    expect(ipLimited.statusCode).toBe(429);
-    expect(ipLimited.headers['retry-after']).toBe('2');
-    expect(ipLimited.json()).toMatchObject({ error: { code: 'TASK_IP_QUEUE_LIMIT' } });
+    const subjectLimited = await createTask(harness, limitedPreview, '203.0.113.61');
+    expect(subjectLimited.statusCode).toBe(429);
+    expect(subjectLimited.headers['retry-after']).toBe('2');
+    expect(subjectLimited.json()).toMatchObject({
+      error: { code: 'TASK_SUBJECT_QUEUE_LIMIT' },
+    });
 
     const competitorPreviews: string[] = [];
     for (let index = 0; index < 49; index += 1) {

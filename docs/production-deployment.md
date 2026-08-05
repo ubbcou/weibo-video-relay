@@ -69,7 +69,10 @@ allowusers wbdeploy
 umask 077
 cp .env.production.example .env.production
 secret="$(openssl rand -base64 48)"
+visitor_subject_secret="$(openssl rand -base64 48)"
 sed -i "s|^PREVIEW_TOKEN_SECRET=.*|PREVIEW_TOKEN_SECRET=$secret|" .env.production
+sed -i "s|^VISITOR_SUBJECT_SECRET=.*|VISITOR_SUBJECT_SECRET=$visitor_subject_secret|" .env.production
+unset secret visitor_subject_secret
 chmod 600 .env.production
 ```
 
@@ -90,7 +93,9 @@ chmod 600 .env.production
 Issue、CI 日志或普通备份目录。
 
 `PREVIEW_TOKEN_SECRET` 用于加密解析凭证和生成日志中的 IP 指纹。轮换会立即使尚未使用的旧解析
-凭证失效，并改变后续日志指纹；已创建任务使用独立的随机任务 Token，不会因此丢失。轮换步骤：
+凭证失效，并改变后续日志指纹；已创建任务使用独立的随机任务 Token，不会因此丢失。`VISITOR_SUBJECT_SECRET`
+只用于派生稳定的访客用量主体和任务所有者，必须独立生成并长期保持不变；轮换它会重置访客额度并使
+现有访客任务失去所有权，仅在确认泄漏并接受该影响时才允许轮换。预览密钥的常规轮换步骤：
 
 ```bash
 cp .env.production "/secure/off-host/location/.env.production.$(date -u +%Y%m%dT%H%M%SZ)"

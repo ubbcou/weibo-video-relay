@@ -65,34 +65,39 @@ export function createIdentityAdministration(
 
   return {
     async createMember(input) {
-      const displayName = requireLabel(input.displayName);
-      for (let attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt += 1) {
-        const member = createMemberRecord(displayName, input.now, generateRandomBytes);
-        const { id } = member;
-        if (await repository.getMember(id)) continue;
-        await repository.putMember(member);
-        observability.info('identity.member_created', { memberId: member.id });
-        return member;
-      }
-      throw new Error('Could not allocate a unique member ID');
+      return allocateMember(
+        input.displayName,
+        input.now,
+        generateRandomBytes,
+        'Could not allocate a unique member ID',
+        async (member) => {
+          if (await repository.getMember(member.id)) return undefined;
+          await repository.putMember(member);
+          observability.info('identity.member_created', { memberId: member.id });
+          return member;
+        },
+      );
     },
 
     async inviteMember(input) {
-      const displayName = requireLabel(input.displayName);
       const deviceLabel = requireLabel(input.deviceLabel);
-      for (let attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt += 1) {
-        const member = createMemberRecord(displayName, input.now, generateRandomBytes);
-        const issued = issueAccessKey(generateRandomBytes);
-        const credential = createCredentialRecord(member, deviceLabel, input.now, issued);
-        if (!(await repository.createMemberWithCredential(member, credential))) continue;
-        observability.info('identity.member_invited', { memberId: member.id });
-        return {
-          accessKey: issued.accessKey,
-          credential: credentialSummary(credential),
-          member,
-        };
-      }
-      throw new Error('Could not allocate unique member and credential IDs');
+      return allocateMember(
+        input.displayName,
+        input.now,
+        generateRandomBytes,
+        'Could not allocate unique member and credential IDs',
+        async (member) => {
+          const issued = issueAccessKey(generateRandomBytes);
+          const credential = createCredentialRecord(member, deviceLabel, input.now, issued);
+          if (!(await repository.createMemberWithCredential(member, credential))) return undefined;
+          observability.info('identity.member_invited', { memberId: member.id });
+          return {
+            accessKey: issued.accessKey,
+            credential: credentialSummary(credential),
+            member,
+          };
+        },
+      );
     },
 
     async issueCredential(input) {
@@ -141,6 +146,21 @@ export function createIdentityAdministration(
       return result.member;
     },
   };
+}
+
+async function allocateMember<Result>(
+  displayNameValue: string,
+  now: number,
+  generateRandomBytes: (size: number) => Buffer,
+  failureMessage: string,
+  persist: (member: Member) => Promise<Result | undefined>,
+): Promise<Result> {
+  const displayName = requireLabel(displayNameValue);
+  for (let attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt += 1) {
+    const result = await persist(createMemberRecord(displayName, now, generateRandomBytes));
+    if (result !== undefined) return result;
+  }
+  throw new Error(failureMessage);
 }
 
 function createMemberRecord(

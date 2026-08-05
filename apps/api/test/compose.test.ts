@@ -64,6 +64,9 @@ describe('Docker Compose degradation boundary', () => {
     expect(compose).toContain(
       'PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:?PREVIEW_TOKEN_SECRET is required}',
     );
+    expect(compose).toContain(
+      'VISITOR_SUBJECT_SECRET: ${VISITOR_SUBJECT_SECRET:?VISITOR_SUBJECT_SECRET is required}',
+    );
     expect(compose).toContain('certbot/certbot:v5.2.2');
     expect(compose).toContain('restart: unless-stopped');
     expect(compose).toContain('letsencrypt:/etc/letsencrypt');
@@ -92,6 +95,9 @@ describe('Docker Compose degradation boundary', () => {
     expect(compose).toContain('--header="Host: $${APP_DOMAIN}"');
     expect(compose).toContain(
       'PREVIEW_TOKEN_SECRET: ${PREVIEW_TOKEN_SECRET:?PREVIEW_TOKEN_SECRET is required}',
+    );
+    expect(compose).toContain(
+      'VISITOR_SUBJECT_SECRET: ${VISITOR_SUBJECT_SECRET:?VISITOR_SUBJECT_SECRET is required}',
     );
     expect(innerNginx).toContain('proxy_set_header X-Forwarded-For $http_x_forwarded_for;');
     expect(innerNginx).toContain('location /protected-downloads/');

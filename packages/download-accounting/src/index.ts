@@ -69,7 +69,7 @@ export type AdmissionFailure =
   | 'disk_pressure'
   | 'global_bytes'
   | 'global_queue'
-  | 'ip_queue'
+  | 'subject_queue'
   | 'minute'
   | 'storage_capacity';
 
@@ -735,7 +735,7 @@ function parseArtifact(raw: unknown): ReusableArtifact | undefined {
 function rejectionToLimit(value: number): AdmissionFailure {
   if (value === 1) return 'minute';
   if (value === 2) return 'daily';
-  if (value === 3) return 'ip_queue';
+  if (value === 3) return 'subject_queue';
   if (value === 4) return 'global_queue';
   return 'global_bytes';
 }

@@ -85,7 +85,7 @@ type RequestIdentity =
     };
 ```
 
-访客的 `usageSubject` 和 `taskOwner` 由规范化网络地址经过服务端秘密 HMAC 后派生；成员则由不可变成员 ID 派生。原始 IP 只存在于当前请求身份中，用于滥用控制和隐私保护后的可观测性，不写入用量或任务持久化记录。
+访客的 `usageSubject` 和 `taskOwner` 由规范化网络地址经过服务端秘密 HMAC 后派生；成员则由不可变成员 ID 派生。访客 HMAC 使用独立且长期稳定的 `VISITOR_SUBJECT_SECRET`，不得复用会常规轮换的预览凭证密钥。原始 IP 只存在于当前请求身份中，用于滥用控制和隐私保护后的可观测性，不写入用量或任务持久化记录。
 
 ## 模块接缝
 

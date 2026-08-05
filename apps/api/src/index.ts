@@ -28,6 +28,8 @@ const heartbeatKey = process.env.WORKER_HEARTBEAT_KEY ?? 'worker:heartbeat';
 const heartbeatMaxAgeMs = Number(process.env.WORKER_HEARTBEAT_MAX_AGE_MS ?? '15000');
 const previewTokenSecret =
   process.env.PREVIEW_TOKEN_SECRET || randomBytes(32).toString('base64url');
+const visitorSubjectSecret =
+  process.env.VISITOR_SUBJECT_SECRET || randomBytes(32).toString('base64url');
 const privilegedQuota = createPrivilegedQuotaPolicy(process.env);
 const observability = createStructuredLogger({ service: 'api' });
 
@@ -66,7 +68,7 @@ const app = buildApp({
   }),
   externalServices,
   identity: createIdentityModule(new RedisIdentityRepository(redis), {
-    visitorSubjectSecret: previewTokenSecret,
+    visitorSubjectSecret,
   }),
   downloadTasks,
   logIpSecret: previewTokenSecret,
@@ -75,7 +77,7 @@ const app = buildApp({
   previewTokenSecret,
   quotaPolicy: privilegedQuota,
   sessionAttemptLimiter: createRedisSessionAttemptLimiter(redis),
-  visitorSubjectSecret: previewTokenSecret,
+  visitorSubjectSecret,
 });
 
 async function shutdown(signal: string): Promise<void> {

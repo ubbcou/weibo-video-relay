@@ -37,6 +37,7 @@ describe('production deployment script', () => {
         'APP_PORT=18080',
         'CERTBOT_EMAIL=ci@example.com',
         'PREVIEW_TOKEN_SECRET=ci-only-secret-with-at-least-32-characters',
+        'VISITOR_SUBJECT_SECRET=ci-only-stable-visitor-secret-at-least-32-characters',
         '',
       ].join('\n'),
     );

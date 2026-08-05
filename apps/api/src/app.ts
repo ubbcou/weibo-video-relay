@@ -34,7 +34,7 @@ import {
   thumbnailTokenCookieName,
 } from './preview/thumbnail-proxy.js';
 import { PreviewTokenError, verifyPreviewToken } from './preview/preview-token.js';
-import type { IdentityModule } from './identity/identity-module.js';
+import { DEFAULT_VISITOR_SUBJECT_SECRET, type IdentityModule } from './identity/identity-module.js';
 import { registerRequestIdentity, requestIdentityOf } from './identity/request-identity-http.js';
 import { registerIdentitySessionRoutes } from './identity/session-http.js';
 import {
@@ -64,7 +64,7 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
   const previewProtection = dependencies.previewProtection ?? createMemoryPreviewProtectionStore();
   const observability = dependencies.observability ?? noopLogger;
   const logIpSecret = dependencies.logIpSecret ?? 'development-log-ip-secret';
-  const visitorSubjectSecret = dependencies.visitorSubjectSecret ?? logIpSecret;
+  const visitorSubjectSecret = dependencies.visitorSubjectSecret ?? DEFAULT_VISITOR_SUBJECT_SECRET;
   const clientIpHash = (ip: string) => fingerprintIp(ip, logIpSecret);
   const tokenSecret = dependencies.previewTokenSecret ?? 'development-preview-token-secret';
   const thumbnailProxy = createThumbnailProxy(dependencies.externalServices, tokenSecret);
@@ -542,8 +542,8 @@ function sendDownloadAdmissionError(reply: FastifyReply, error: DownloadAdmissio
       message: '服务器磁盘压力较高，暂不接受新任务，请稍后重试。',
       statusCode: 503,
     },
-    ip_queue: {
-      code: 'TASK_IP_QUEUE_LIMIT',
+    subject_queue: {
+      code: 'TASK_SUBJECT_QUEUE_LIMIT',
       message: '你已有两个任务正在排队，请稍后重试。',
       statusCode: 429,
     },

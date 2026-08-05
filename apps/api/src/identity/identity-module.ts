@@ -22,7 +22,7 @@ const DUMMY_CREDENTIAL_ID = asCredentialId('00000000000000000000000000000000');
 const DUMMY_MEMBER_ID = asMemberId('mem_dummy');
 const DUMMY_SECRET = 'A'.repeat(43);
 const DUMMY_SECRET_DIGEST = digestSecret(DUMMY_SECRET);
-export const DEFAULT_VISITOR_SUBJECT_SECRET = 'development-log-ip-secret';
+export const DEFAULT_VISITOR_SUBJECT_SECRET = 'development-visitor-subject-secret';
 
 export interface IdentityModule {
   createSession(input: {
