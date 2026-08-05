@@ -153,7 +153,7 @@ test('刷新页面后恢复本机当天任务且本地记录不含原始查询�
     .not.toContain('rawUrl');
 });
 
-test('升级后旧任务先用本地 Token 恢复，成功后删除本地 Token', async ({ page }) => {
+test('升级后立即删除旧任务 Token 且不再发送', async ({ page }) => {
   await page.addInitScript(() => {
     window.localStorage.setItem(
       'ifnet:weibo-download-tasks:v1',
@@ -168,12 +168,8 @@ test('升级后旧任务先用本地 Token 恢复，成功后删除本地 Token'
       ]),
     );
   });
-  let requests = 0;
   await page.route('**/api/tasks/legacy-task', async (route) => {
-    requests += 1;
-    if (requests === 1) {
-      expect(route.request().headers().authorization).toBe('Bearer legacy-task-token');
-    }
+    expect(route.request().headers().authorization).toBeUndefined();
     await route.fulfill({ json: task('queued', { queuePosition: 1 }, 'legacy-task') });
   });
 

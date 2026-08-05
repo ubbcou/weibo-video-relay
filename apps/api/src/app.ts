@@ -35,11 +35,13 @@ import {
 } from './preview/thumbnail-proxy.js';
 import { PreviewTokenError, verifyPreviewToken } from './preview/preview-token.js';
 import type { IdentityModule } from './identity/identity-module.js';
+import { registerRequestIdentity, requestIdentityOf } from './identity/request-identity-http.js';
 import { registerIdentitySessionRoutes } from './identity/session-http.js';
 import {
   createMemorySessionAttemptLimiter,
   type SessionAttemptLimiter,
 } from './identity/session-attempt-limiter.js';
+import type { QuotaPolicy } from './runtime/privileged-quota.js';
 
 const TASK_COOKIE_MAX_AGE_SECONDS = 2 * 24 * 60 * 60;
 
@@ -52,7 +54,9 @@ export interface AppDependencies {
   downloadTasks?: DownloadTaskService;
   previewProtection?: PreviewProtectionStore;
   previewTokenSecret?: string;
+  quotaPolicy?: QuotaPolicy;
   sessionAttemptLimiter?: SessionAttemptLimiter;
+  visitorSubjectSecret?: string;
 }
 
 export function buildApp(dependencies: AppDependencies): FastifyInstance {
@@ -60,10 +64,20 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
   const previewProtection = dependencies.previewProtection ?? createMemoryPreviewProtectionStore();
   const observability = dependencies.observability ?? noopLogger;
   const logIpSecret = dependencies.logIpSecret ?? 'development-log-ip-secret';
+  const visitorSubjectSecret = dependencies.visitorSubjectSecret ?? logIpSecret;
   const clientIpHash = (ip: string) => fingerprintIp(ip, logIpSecret);
   const tokenSecret = dependencies.previewTokenSecret ?? 'development-preview-token-secret';
   const thumbnailProxy = createThumbnailProxy(dependencies.externalServices, tokenSecret);
+  const quotaPolicy = dependencies.quotaPolicy;
   app.decorate('externalServices', dependencies.externalServices);
+
+  registerRequestIdentity(app, {
+    clientIpHash,
+    identity: dependencies.identity,
+    now: dependencies.externalServices.now,
+    observability,
+    visitorSubjectSecret,
+  });
 
   if (dependencies.identity) {
     registerIdentitySessionRoutes(app, {
@@ -110,7 +124,12 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
 
   app.post<{ Body: { url?: unknown } }>('/api/previews', async (request, reply) => {
     const now = dependencies.externalServices.now();
-    const quota = await previewProtection.consumeQuota(request.ip, now);
+    const identity = requestIdentityOf(request);
+    const quota = await previewProtection.consumeQuota(
+      identity.usageSubject,
+      now,
+      quotaPolicy?.resolvePreviewRateLimits(identity),
+    );
     if (!quota.allowed) {
       const minuteLimited = quota.limit === 'minute';
       const retryAfterSeconds = quota.retryAfterSeconds ?? 1;
@@ -275,10 +294,13 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
       if (typeof request.body?.previewToken !== 'string') throw new PreviewTokenError('invalid');
       const now = dependencies.externalServices.now();
       const preview = verifyPreviewToken(request.body.previewToken, tokenSecret, now);
+      const identity = requestIdentityOf(request);
       const task = await dependencies.downloadTasks.createTask({
-        clientIp: request.ip,
         now,
+        ownerSubject: identity.taskOwner,
         preview,
+        rateLimits: quotaPolicy?.resolveDownloadRateLimits(identity),
+        usageSubject: identity.usageSubject,
       });
       observability.info('task.created', {
         clientIpHash: clientIpHash(request.ip),
@@ -319,10 +341,12 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
   app.get('/api/tasks/quota', async (request, reply) => {
     if (!dependencies.downloadTasks) return sendDownloadUnavailable(reply);
     try {
+      const identity = requestIdentityOf(request);
       return reply.code(200).send(
         await dependencies.downloadTasks.getQuota({
-          clientIp: request.ip,
           now: dependencies.externalServices.now(),
+          rateLimits: quotaPolicy?.resolveDownloadRateLimits(identity),
+          usageSubject: identity.usageSubject,
         }),
       );
     } catch {
@@ -342,8 +366,8 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
     if (!taskToken) return sendTaskUnauthorized(reply);
 
     const task = await dependencies.downloadTasks.getTask({
-      clientIp: request.ip,
       now: dependencies.externalServices.now(),
+      ownerSubject: requestIdentityOf(request).taskOwner,
       taskId: request.params.taskId,
       taskToken,
     });
@@ -365,8 +389,8 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
     if (!taskToken) return sendTaskUnauthorized(reply);
 
     const result = await dependencies.downloadTasks.cancelTask({
-      clientIp: request.ip,
       now: dependencies.externalServices.now(),
+      ownerSubject: requestIdentityOf(request).taskOwner,
       taskId: request.params.taskId,
       taskToken,
     });
@@ -412,8 +436,8 @@ export function buildApp(dependencies: AppDependencies): FastifyInstance {
     if (!taskToken) return sendTaskUnauthorized(reply);
 
     const download = await dependencies.downloadTasks.authorizeDownload({
-      clientIp: request.ip,
       now: dependencies.externalServices.now(),
+      ownerSubject: requestIdentityOf(request).taskOwner,
       taskId: request.params.taskId,
       taskToken,
     });

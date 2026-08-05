@@ -1,5 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
+import { asCredentialId, type CredentialId } from './model.js';
+
 const ACCESS_KEY_PREFIX = 'wbk';
 const CREDENTIAL_ID_BYTES = 16;
 const SECRET_BYTES = 32;
@@ -9,19 +11,19 @@ const ACCESS_KEY_PATTERN = /^wbk_([0-9a-f]{32})_([A-Za-z0-9_-]{43})$/;
 
 export interface IssuedAccessKey {
   accessKey: string;
-  credentialId: string;
+  credentialId: CredentialId;
   secretDigest: string;
 }
 
 export interface ParsedAccessKey {
-  credentialId: string;
+  credentialId: CredentialId;
   secret: string;
 }
 
 export function issueAccessKey(
   generateRandomBytes: (size: number) => Buffer = randomBytes,
 ): IssuedAccessKey {
-  const credentialId = generateRandomBytes(CREDENTIAL_ID_BYTES).toString('hex');
+  const credentialId = asCredentialId(generateRandomBytes(CREDENTIAL_ID_BYTES).toString('hex'));
   const secret = generateRandomBytes(SECRET_BYTES).toString('base64url');
   if (!CREDENTIAL_ID_PATTERN.test(credentialId) || !SECRET_PATTERN.test(secret)) {
     throw new Error('Random source returned an invalid access key');
@@ -38,7 +40,7 @@ export function parseAccessKey(value: string): ParsedAccessKey | undefined {
   if (!match) return undefined;
   const [, credentialId, secret] = match;
   if (!credentialId || !secret) return undefined;
-  return { credentialId, secret };
+  return { credentialId: asCredentialId(credentialId), secret };
 }
 
 export function digestSecret(secret: string): string {

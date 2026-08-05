@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import type { StructuredLogger } from '@ifnet/observability';
+
 import { createIdentityAdministration } from '../src/identity/administration.js';
 import { runIdentityCli } from '../src/identity/cli.js';
 import { createIdentityModule } from '../src/identity/identity-module.js';
@@ -10,8 +12,15 @@ const now = Date.UTC(2026, 7, 4, 8);
 describe('identity administration', () => {
   it('manages independent device credentials and revokes only their sessions', async () => {
     const repository = new MemoryIdentityRepository();
+    const auditEvents: unknown[] = [];
+    const observability: StructuredLogger = {
+      error: (event, fields) => auditEvents.push({ event, fields, level: 'error' }),
+      info: (event, fields) => auditEvents.push({ event, fields, level: 'info' }),
+      warn: (event, fields) => auditEvents.push({ event, fields, level: 'warn' }),
+    };
     const administration = createIdentityAdministration(repository, {
       generateRandomBytes: deterministicRandom(1),
+      observability,
     });
     const identity = createIdentityModule(repository, {
       generateRandomBytes: deterministicRandom(100),
@@ -57,6 +66,9 @@ describe('identity administration', () => {
       { label: 'Mac mini', status: 'revoked' },
       { label: 'iPhone', status: 'active' },
     ]);
+    const serializedAuditEvents = JSON.stringify(auditEvents);
+    expect(serializedAuditEvents).not.toContain(mac.credential.id);
+    expect(serializedAuditEvents).not.toContain(phone.credential.id);
   });
 
   it('suspends a member, revokes all sessions, and permits later activation', async () => {
@@ -105,7 +117,7 @@ describe('identity administration', () => {
     ).resolves.toMatchObject({ identity: { kind: 'member', memberId: member.id } });
   });
 
-  it('exposes lifecycle operations through the private CLI and prints a key only when issued', async () => {
+  it('invites a member with one CLI command and prints the first device key only once', async () => {
     const repository = new MemoryIdentityRepository();
     const administration = createIdentityAdministration(repository, {
       generateRandomBytes: deterministicRandom(3),
@@ -115,10 +127,20 @@ describe('identity administration', () => {
     const run = (arguments_: string[]) =>
       runIdentityCli(arguments_, { administration, now: () => now, stderr, stdout });
 
-    expect(await run(['member', 'create', '--name', '成员三', '--profile', 'member'])).toBe(0);
+    expect(await run(['member', 'invite', '--name', '成员三', '--device', 'Mac mini'])).toBe(0);
+    const invitationOutput = stdout.mock.calls.at(-1)?.[0] ?? '';
+    expect(invitationOutput).toContain('"accessKey": "wbk_');
+    expect(invitationOutput).toContain('"displayName": "成员三"');
+    expect(invitationOutput).toContain('"label": "Mac mini"');
+    expect(invitationOutput).not.toContain('secretDigest');
+
     const member = (await administration.listMembers())[0];
     if (!member) throw new Error('Expected member');
-    expect(await run(['credential', 'issue', member.id, '--label', 'Mac mini'])).toBe(0);
+    await expect(administration.listCredentials(member.id)).resolves.toMatchObject([
+      { label: 'Mac mini', status: 'active' },
+    ]);
+
+    expect(await run(['credential', 'issue', member.id, '--label', 'iPhone'])).toBe(0);
     expect(stdout.mock.calls.at(-1)?.[0]).toContain('"accessKey":"wbk_');
     expect(stdout.mock.calls.at(-1)?.[0]).not.toContain('secretDigest');
 

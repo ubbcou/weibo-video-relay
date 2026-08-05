@@ -3,7 +3,14 @@ import { randomBytes } from 'node:crypto';
 import { noopLogger, type StructuredLogger } from '@ifnet/observability';
 
 import { issueAccessKey } from './access-key.js';
-import type { AccessKeyCredential, Member, MemberStatus } from './model.js';
+import {
+  asMemberId,
+  type AccessKeyCredential,
+  type CredentialId,
+  type Member,
+  type MemberId,
+  type MemberStatus,
+} from './model.js';
 import type { IdentityRepository } from './repository.js';
 
 const MEMBER_ID_BYTES = 16;
@@ -11,21 +18,30 @@ const MAX_CREATE_ATTEMPTS = 5;
 
 export interface IdentityAdministration {
   createMember(input: { displayName: string; now: number }): Promise<Member>;
+  inviteMember(input: {
+    deviceLabel: string;
+    displayName: string;
+    now: number;
+  }): Promise<InvitedMember>;
   issueCredential(input: {
     label: string;
-    memberId: string;
+    memberId: MemberId;
     now: number;
   }): Promise<IssuedCredential>;
-  listCredentials(memberId: string): Promise<CredentialSummary[]>;
+  listCredentials(memberId: MemberId): Promise<CredentialSummary[]>;
   listMembers(): Promise<Member[]>;
-  revokeAllSessions(memberId: string): Promise<number>;
-  revokeCredential(credentialId: string, now: number): Promise<CredentialSummary>;
-  setMemberStatus(memberId: string, status: MemberStatus, now: number): Promise<Member>;
+  revokeAllSessions(memberId: MemberId): Promise<number>;
+  revokeCredential(credentialId: CredentialId, now: number): Promise<CredentialSummary>;
+  setMemberStatus(memberId: MemberId, status: MemberStatus, now: number): Promise<Member>;
 }
 
 export interface IssuedCredential {
   accessKey: string;
   credential: CredentialSummary;
+}
+
+export interface InvitedMember extends IssuedCredential {
+  member: Member;
 }
 
 export type CredentialSummary = Omit<AccessKeyCredential, 'secretDigest'>;
@@ -51,16 +67,9 @@ export function createIdentityAdministration(
     async createMember(input) {
       const displayName = requireLabel(input.displayName);
       for (let attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt += 1) {
-        const id = `mem_${generateRandomBytes(MEMBER_ID_BYTES).toString('base64url')}`;
+        const member = createMemberRecord(displayName, input.now, generateRandomBytes);
+        const { id } = member;
         if (await repository.getMember(id)) continue;
-        const member: Member = {
-          createdAt: input.now,
-          displayName,
-          id,
-          quotaProfileId: 'member',
-          status: 'active',
-          updatedAt: input.now,
-        };
         await repository.putMember(member);
         observability.info('identity.member_created', { memberId: member.id });
         return member;
@@ -68,22 +77,32 @@ export function createIdentityAdministration(
       throw new Error('Could not allocate a unique member ID');
     },
 
+    async inviteMember(input) {
+      const displayName = requireLabel(input.displayName);
+      const deviceLabel = requireLabel(input.deviceLabel);
+      for (let attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt += 1) {
+        const member = createMemberRecord(displayName, input.now, generateRandomBytes);
+        const issued = issueAccessKey(generateRandomBytes);
+        const credential = createCredentialRecord(member, deviceLabel, input.now, issued);
+        if (!(await repository.createMemberWithCredential(member, credential))) continue;
+        observability.info('identity.member_invited', { memberId: member.id });
+        return {
+          accessKey: issued.accessKey,
+          credential: credentialSummary(credential),
+          member,
+        };
+      }
+      throw new Error('Could not allocate unique member and credential IDs');
+    },
+
     async issueCredential(input) {
       const member = await requireMember(repository, input.memberId);
       if (member.status !== 'active') throw new IdentityAdministrationError('invalid_input');
       const label = requireLabel(input.label);
       const issued = issueAccessKey(generateRandomBytes);
-      const credential: AccessKeyCredential = {
-        createdAt: input.now,
-        id: issued.credentialId,
-        label,
-        memberId: member.id,
-        secretDigest: issued.secretDigest,
-        status: 'active',
-      };
+      const credential = createCredentialRecord(member, label, input.now, issued);
       await repository.putCredential(credential);
       observability.info('identity.credential_issued', {
-        credentialId: credential.id,
         memberId: member.id,
       });
       return { accessKey: issued.accessKey, credential: credentialSummary(credential) };
@@ -105,7 +124,6 @@ export function createIdentityAdministration(
       const result = await repository.revokeCredential(credentialId, now);
       if (!result) throw new IdentityAdministrationError('credential_not_found');
       observability.info('identity.credential_revoked', {
-        credentialId: result.credential.id,
         deleted: result.deletedSessions,
         memberId: result.credential.memberId,
       });
@@ -125,7 +143,38 @@ export function createIdentityAdministration(
   };
 }
 
-async function requireMember(repository: IdentityRepository, memberId: string): Promise<Member> {
+function createMemberRecord(
+  displayName: string,
+  now: number,
+  generateRandomBytes: (size: number) => Buffer,
+): Member {
+  return {
+    createdAt: now,
+    displayName,
+    id: asMemberId(`mem_${generateRandomBytes(MEMBER_ID_BYTES).toString('base64url')}`),
+    quotaProfileId: 'member',
+    status: 'active',
+    updatedAt: now,
+  };
+}
+
+function createCredentialRecord(
+  member: Member,
+  label: string,
+  now: number,
+  issued: ReturnType<typeof issueAccessKey>,
+): AccessKeyCredential {
+  return {
+    createdAt: now,
+    id: issued.credentialId,
+    label,
+    memberId: member.id,
+    secretDigest: issued.secretDigest,
+    status: 'active',
+  };
+}
+
+async function requireMember(repository: IdentityRepository, memberId: MemberId): Promise<Member> {
   const member = await repository.getMember(memberId);
   if (!member) throw new IdentityAdministrationError('member_not_found');
   return member;

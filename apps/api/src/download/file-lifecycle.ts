@@ -13,7 +13,7 @@ import {
   saveExpiredTask,
   type ExpiredTaskRecord,
 } from './expired-task-store.js';
-import { createTaskAuthorizationHash } from './task-authorization.js';
+import { createTaskAuthorizationFromV2 } from './task-authorization.js';
 
 export type DownloadQueue = Queue<DownloadJobData, DownloadJobResult, 'download'>;
 type DownloadJob = Job<DownloadJobData, DownloadJobResult, 'download'>;
@@ -118,18 +118,19 @@ async function expireArtifact(
   job: DownloadJob,
   artifact: ReusableArtifact,
 ): Promise<void> {
-  const expiredTask: ExpiredTaskRecord = {
-    authorizationHash: createTaskAuthorizationHash(job.data.clientIp, job.data.tokenHash),
-    expiresAt: artifact.expiresAt,
-  };
-  await Promise.all([
-    saveExpiredTask(input.redis, job.data.taskId, expiredTask),
+  const authorization = createTaskAuthorizationFromV2(job.data, job.data.tokenHash);
+  const cleanup: Promise<unknown>[] = [
     input.accounting.invalidateArtifact(
       `${job.data.preview.videoId}:${job.data.preview.formatId}`,
       artifact.storageTaskId,
     ),
     input.accounting.releaseStorage(artifact.storageTaskId),
-  ]);
+  ];
+  if (authorization) {
+    const expiredTask: ExpiredTaskRecord = { ...authorization, expiresAt: artifact.expiresAt };
+    cleanup.push(saveExpiredTask(input.redis, job.data.taskId, expiredTask));
+  }
+  await Promise.all(cleanup);
   await job.remove();
   input.onEvent?.('artifact.expired', { taskId: job.data.taskId });
 }

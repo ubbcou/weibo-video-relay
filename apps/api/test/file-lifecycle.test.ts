@@ -17,6 +17,51 @@ afterEach(async () => {
 });
 
 describe('download file lifecycle', () => {
+  it('discards expired legacy jobs without creating an authorization marker or blocking cleanup', async () => {
+    const downloadsDirectory = await mkdtemp(join(tmpdir(), 'ifnet-legacy-lifecycle-'));
+    temporaryDirectories.push(downloadsDirectory);
+    const taskId = '250dd3e5-2587-42d7-8df8-181d7115a121';
+    const remove = vi.fn();
+    const legacyJob = {
+      data: {
+        clientIp: '203.0.113.50',
+        preview: { formatId: 'legacy-format', videoId: 'legacy-video' },
+        taskId,
+        tokenHash: 'legacy-token-hash',
+      },
+      remove,
+      returnvalue: {
+        expiresAt: Date.now() - 1,
+        fileName: 'legacy.mp4',
+        fileSize: 6,
+        storageTaskId: taskId,
+      },
+    };
+    const queue = {
+      getActive: vi.fn().mockResolvedValue([]),
+      getCompleted: vi.fn().mockResolvedValue([legacyJob]),
+      getDelayed: vi.fn().mockResolvedValue([]),
+      getFailed: vi.fn().mockResolvedValue([]),
+      getWaiting: vi.fn().mockResolvedValue([]),
+    } as unknown as DownloadQueue;
+    const invalidateArtifact = vi.fn();
+    const releaseStorage = vi.fn();
+    const set = vi.fn();
+
+    await reconcileDownloadFiles({
+      accounting: { invalidateArtifact, releaseStorage },
+      downloadsDirectory,
+      now: Date.now(),
+      queue,
+      redis: { set } as never,
+    });
+
+    expect(set).not.toHaveBeenCalled();
+    expect(invalidateArtifact).toHaveBeenCalledWith('legacy-video:legacy-format', taskId);
+    expect(releaseStorage).toHaveBeenCalledWith(taskId);
+    expect(remove).toHaveBeenCalledOnce();
+  });
+
   it('rechecks a directory before deletion when its job becomes active after the queue snapshot', async () => {
     const downloadsDirectory = await mkdtemp(join(tmpdir(), 'ifnet-lifecycle-race-'));
     temporaryDirectories.push(downloadsDirectory);

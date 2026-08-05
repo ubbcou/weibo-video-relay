@@ -16,6 +16,7 @@ import {
   type DownloadJobResult,
 } from '@ifnet/contracts';
 
+import { createVisitorIdentity } from '../src/identity/identity-module.js';
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import {
   createdTaskFromResponse,
@@ -124,9 +125,10 @@ describe('download file reuse and lifecycle', () => {
       `${DOWNLOAD_REUSED_TASK_KEY_PREFIX}${inProgressReuse.taskId}`,
     );
     redis.disconnect();
-    expect(reusedRecord).not.toContain('203.0.113.81');
     expect(JSON.parse(reusedRecord ?? '{}')).toMatchObject({
       authorizationHash: expect.any(String),
+      authorizationVersion: 2,
+      ownerSubject: visitorOwner('203.0.113.81'),
       taskId: inProgressReuse.taskId,
     });
     const following = await getTask(harness, inProgressReuse, '203.0.113.81');
@@ -230,10 +232,11 @@ describe('download file reuse and lifecycle', () => {
     ] as const) {
       expect(await expiredRedis.get(`${DOWNLOAD_REUSED_TASK_KEY_PREFIX}${task.taskId}`)).toBeNull();
       const expiredRecord = await expiredRedis.get(`${DOWNLOAD_EXPIRED_KEY_PREFIX}${task.taskId}`);
-      expect(expiredRecord).not.toContain(remoteAddress);
       expect(JSON.parse(expiredRecord ?? '{}')).toMatchObject({
         authorizationHash: expect.any(String),
+        authorizationVersion: 2,
         expiresAt,
+        ownerSubject: visitorOwner(remoteAddress),
       });
     }
     expiredRedis.disconnect();
@@ -264,20 +267,23 @@ describe('download file reuse and lifecycle', () => {
       const completed = await waitForStatus(harness, task, clientIp, 'completed');
       const completedJob = await queue.getJob(task.taskId);
       expect(completedJob?.data).toMatchObject({
-        clientIp,
+        authorizationVersion: 2,
+        ownerSubject: visitorOwner(clientIp),
         preview: { mediaUrl, sourceUrl },
       });
+      expect(completedJob?.data).not.toHaveProperty('clientIp');
 
       now = Date.parse(completed.json().expiresAt as string);
       await expectPathToDisappear(join(harness.downloadsDirectory, task.taskId));
       await expectJobToDisappear(queue, task.taskId);
       const expiredRecord = await redis.get(`${DOWNLOAD_EXPIRED_KEY_PREFIX}${task.taskId}`);
-      expect(expiredRecord).not.toContain(clientIp);
       expect(expiredRecord).not.toContain(sourceUrl);
       expect(expiredRecord).not.toContain(mediaUrl);
       expect(JSON.parse(expiredRecord ?? '{}')).toMatchObject({
         authorizationHash: expect.any(String),
+        authorizationVersion: 2,
         expiresAt: Date.parse(completed.json().expiresAt as string),
+        ownerSubject: visitorOwner(clientIp),
       });
 
       const expired = await getTask(harness, task, clientIp);
@@ -326,12 +332,14 @@ describe('download file reuse and lifecycle', () => {
       expect(failed.statusCode).toBe(200);
       const failedJob = await queue.getJob(task.taskId);
       expect(failedJob?.data).toMatchObject({
-        clientIp,
+        authorizationVersion: 2,
+        ownerSubject: visitorOwner(clientIp),
         preview: {
           mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
           sourceUrl: 'https://weibo.com/tv/show/1034:file-lifecycle',
         },
       });
+      expect(failedJob?.data).not.toHaveProperty('clientIp');
 
       now = (failedJob?.finishedOn ?? now) + 2 * 24 * 60 * 60 * 1_000 + 1;
       await expectJobToDisappear(queue, task.taskId);
@@ -372,24 +380,27 @@ describe('download file reuse and lifecycle', () => {
       expect(cancellation.statusCode).toBe(200);
       expect(cancellation.json()).toMatchObject({ status: 'cancelled' });
       const cancellationRecord = await redis.get(`${DOWNLOAD_CANCEL_KEY_PREFIX}${task.taskId}`);
-      expect(cancellationRecord).not.toContain(clientIp);
       expect(cancellationRecord).not.toContain('https://weibo.com/');
       expect(cancellationRecord).not.toContain('https://f.video.weibocdn.com/');
       expect(JSON.parse(cancellationRecord ?? '{}')).toMatchObject({
         attemptsMade: expect.any(Number),
         authorizationHash: expect.any(String),
+        authorizationVersion: 2,
+        ownerSubject: visitorOwner(clientIp),
         taskId: task.taskId,
       });
 
       const cancelledJob = await waitForFailedJob(queue, task.taskId);
       expect(cancelledJob.failedReason).toBe('TASK_CANCELLED');
       expect(cancelledJob.data).toMatchObject({
-        clientIp,
+        authorizationVersion: 2,
+        ownerSubject: visitorOwner(clientIp),
         preview: {
           mediaUrl: 'https://f.video.weibocdn.com/video.mp4',
           sourceUrl: 'https://weibo.com/tv/show/1034:file-lifecycle',
         },
       });
+      expect(cancelledJob.data).not.toHaveProperty('clientIp');
 
       now = (cancelledJob.finishedOn ?? now) + 2 * 24 * 60 * 60 * 1_000 + 1;
       await expectJobToDisappear(queue, task.taskId);
@@ -467,6 +478,10 @@ async function createPreviewToken(harness: HttpHarness, remoteAddress: string): 
   });
   expect(preview.statusCode).toBe(200);
   return preview.json().previewToken as string;
+}
+
+function visitorOwner(clientIp: string): string {
+  return createVisitorIdentity(clientIp).taskOwner;
 }
 
 async function createTask(

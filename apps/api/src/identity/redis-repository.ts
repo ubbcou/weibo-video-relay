@@ -1,6 +1,18 @@
 import type { Redis } from 'ioredis';
 
-import type { AccessKeyCredential, Member, MemberSession, MemberStatus } from './model.js';
+import {
+  asCredentialId,
+  asMemberId,
+  asSessionIdDigest,
+  compareIdentityRecords,
+  type AccessKeyCredential,
+  type CredentialId,
+  type Member,
+  type MemberId,
+  type MemberSession,
+  type MemberStatus,
+  type SessionIdDigest,
+} from './model.js';
 import type {
   CredentialRevocationResult,
   IdentityRepository,
@@ -8,6 +20,28 @@ import type {
 } from './repository.js';
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const CREATE_MEMBER_WITH_CREDENTIAL_SCRIPT = `
+if redis.call('EXISTS', KEYS[1]) == 1 or redis.call('EXISTS', KEYS[2]) == 1 then
+  return 0
+end
+redis.call('HSET', KEYS[1],
+  'createdAt', ARGV[1],
+  'displayName', ARGV[2],
+  'id', ARGV[3],
+  'quotaProfileId', ARGV[4],
+  'status', ARGV[5],
+  'updatedAt', ARGV[6])
+redis.call('SADD', KEYS[3], ARGV[3])
+redis.call('HSET', KEYS[2],
+  'createdAt', ARGV[7],
+  'id', ARGV[8],
+  'label', ARGV[9],
+  'memberId', ARGV[10],
+  'secretDigest', ARGV[11],
+  'status', ARGV[12])
+redis.call('SADD', KEYS[4], ARGV[8])
+return 1
+`;
 const CREATE_SESSION_SCRIPT = `
 if redis.call('HGET', KEYS[1], 'status') ~= 'active' then
   return 0
@@ -102,6 +136,39 @@ export class RedisIdentityRepository implements IdentityRepository {
     private readonly prefix = 'identity:v1',
   ) {}
 
+  async createMemberWithCredential(
+    member: Member,
+    credential: AccessKeyCredential,
+  ): Promise<boolean> {
+    requireSafeId('member ID', member.id);
+    requireSafeId('credential ID', credential.id);
+    requireSafeId('credential member ID', credential.memberId);
+    if (credential.memberId !== member.id) {
+      throw new Error('Credential member does not match invited member');
+    }
+    const result = await this.redis.eval(
+      CREATE_MEMBER_WITH_CREDENTIAL_SCRIPT,
+      4,
+      this.memberKey(member.id),
+      this.credentialKey(credential.id),
+      `${this.prefix}:members`,
+      this.memberCredentialsKey(member.id),
+      member.createdAt,
+      member.displayName,
+      member.id,
+      member.quotaProfileId,
+      member.status,
+      member.updatedAt,
+      credential.createdAt,
+      credential.id,
+      credential.label,
+      credential.memberId,
+      credential.secretDigest,
+      credential.status,
+    );
+    return result === 1;
+  }
+
   async createSession(session: MemberSession, credentialLastUsedAt: number): Promise<boolean> {
     requireSafeId('member ID', session.memberId);
     requireSafeId('credential ID', session.credentialId);
@@ -127,7 +194,7 @@ export class RedisIdentityRepository implements IdentityRepository {
     return result === 1;
   }
 
-  async deleteSession(idDigest: string): Promise<void> {
+  async deleteSession(idDigest: SessionIdDigest): Promise<void> {
     requireSafeId('session digest', idDigest);
     await this.redis.eval(
       DELETE_SESSION_SCRIPT,
@@ -139,20 +206,7 @@ export class RedisIdentityRepository implements IdentityRepository {
     );
   }
 
-  async deleteSessionsForCredential(credentialId: string): Promise<number> {
-    requireSafeId('credential ID', credentialId);
-    const result = await this.redis.eval(
-      DELETE_INDEXED_SESSIONS_SCRIPT,
-      1,
-      this.credentialSessionsKey(credentialId),
-      `${this.prefix}:session:`,
-      `${this.prefix}:member-sessions:`,
-      'memberId',
-    );
-    return readRedisCount(result);
-  }
-
-  async deleteSessionsForMember(memberId: string): Promise<number> {
+  async deleteSessionsForMember(memberId: MemberId): Promise<number> {
     requireSafeId('member ID', memberId);
     const result = await this.redis.eval(
       DELETE_INDEXED_SESSIONS_SCRIPT,
@@ -165,42 +219,42 @@ export class RedisIdentityRepository implements IdentityRepository {
     return readRedisCount(result);
   }
 
-  async getCredential(id: string): Promise<AccessKeyCredential | undefined> {
+  async getCredential(id: CredentialId): Promise<AccessKeyCredential | undefined> {
     requireSafeId('credential ID', id);
     const record = await this.redis.hgetall(this.credentialKey(id));
     if (Object.keys(record).length === 0) return undefined;
     return decodeCredential(record);
   }
 
-  async getMember(id: string): Promise<Member | undefined> {
+  async getMember(id: MemberId): Promise<Member | undefined> {
     requireSafeId('member ID', id);
     const record = await this.redis.hgetall(this.memberKey(id));
     if (Object.keys(record).length === 0) return undefined;
     return decodeMember(record);
   }
 
-  async getSession(idDigest: string): Promise<MemberSession | undefined> {
+  async getSession(idDigest: SessionIdDigest): Promise<MemberSession | undefined> {
     requireSafeId('session digest', idDigest);
     const record = await this.redis.hgetall(this.sessionKey(idDigest));
     if (Object.keys(record).length === 0) return undefined;
     return decodeSession(record);
   }
 
-  async listCredentials(memberId: string): Promise<AccessKeyCredential[]> {
+  async listCredentials(memberId: MemberId): Promise<AccessKeyCredential[]> {
     requireSafeId('member ID', memberId);
     const ids = await this.redis.smembers(this.memberCredentialsKey(memberId));
-    const credentials = await Promise.all(ids.map((id) => this.getCredential(id)));
+    const credentials = await Promise.all(ids.map((id) => this.getCredential(asCredentialId(id))));
     return credentials
       .filter((credential): credential is AccessKeyCredential => credential !== undefined)
-      .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
+      .sort(compareIdentityRecords);
   }
 
   async listMembers(): Promise<Member[]> {
     const ids = await this.redis.smembers(`${this.prefix}:members`);
-    const members = await Promise.all(ids.map((id) => this.getMember(id)));
+    const members = await Promise.all(ids.map((id) => this.getMember(asMemberId(id))));
     return members
       .filter((member): member is Member => member !== undefined)
-      .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
+      .sort(compareIdentityRecords);
   }
 
   async putCredential(credential: AccessKeyCredential): Promise<void> {
@@ -223,7 +277,7 @@ export class RedisIdentityRepository implements IdentityRepository {
   }
 
   async revokeCredential(
-    id: string,
+    id: CredentialId,
     revokedAt: number,
   ): Promise<CredentialRevocationResult | undefined> {
     requireSafeId('credential ID', id);
@@ -247,7 +301,7 @@ export class RedisIdentityRepository implements IdentityRepository {
   }
 
   async updateMemberStatus(
-    id: string,
+    id: MemberId,
     status: MemberStatus,
     updatedAt: number,
   ): Promise<MemberStatusUpdateResult | undefined> {
@@ -271,27 +325,27 @@ export class RedisIdentityRepository implements IdentityRepository {
     return { deletedSessions, member };
   }
 
-  private credentialKey(id: string): string {
+  private credentialKey(id: CredentialId): string {
     return `${this.prefix}:credential:${id}`;
   }
 
-  private credentialSessionsKey(id: string): string {
+  private credentialSessionsKey(id: CredentialId): string {
     return `${this.prefix}:credential-sessions:${id}`;
   }
 
-  private memberCredentialsKey(id: string): string {
+  private memberCredentialsKey(id: MemberId): string {
     return `${this.prefix}:member-credentials:${id}`;
   }
 
-  private memberKey(id: string): string {
+  private memberKey(id: MemberId): string {
     return `${this.prefix}:member:${id}`;
   }
 
-  private memberSessionsKey(id: string): string {
+  private memberSessionsKey(id: MemberId): string {
     return `${this.prefix}:member-sessions:${id}`;
   }
 
-  private sessionKey(idDigest: string): string {
+  private sessionKey(idDigest: SessionIdDigest): string {
     return `${this.prefix}:session:${idDigest}`;
   }
 }
@@ -313,7 +367,7 @@ function decodeMember(record: Record<string, string>): Member {
   return {
     createdAt: readTimestamp(record, 'createdAt'),
     displayName: readString(record, 'displayName'),
-    id: readSafeId(record, 'id'),
+    id: asMemberId(readSafeId(record, 'id')),
     quotaProfileId: readString(record, 'quotaProfileId'),
     status,
     updatedAt: readTimestamp(record, 'updatedAt'),
@@ -338,10 +392,10 @@ function decodeCredential(record: Record<string, string>): AccessKeyCredential {
   if (status !== 'active' && status !== 'revoked') throw corrupt('credential status');
   return {
     createdAt: readTimestamp(record, 'createdAt'),
-    id: readSafeId(record, 'id'),
+    id: asCredentialId(readSafeId(record, 'id')),
     label: readString(record, 'label'),
     ...(record.lastUsedAt === undefined ? {} : { lastUsedAt: readTimestamp(record, 'lastUsedAt') }),
-    memberId: readSafeId(record, 'memberId'),
+    memberId: asMemberId(readSafeId(record, 'memberId')),
     ...(record.revokedAt === undefined ? {} : { revokedAt: readTimestamp(record, 'revokedAt') }),
     secretDigest: readString(record, 'secretDigest'),
     status,
@@ -351,10 +405,10 @@ function decodeCredential(record: Record<string, string>): AccessKeyCredential {
 function decodeSession(record: Record<string, string>): MemberSession {
   return {
     createdAt: readTimestamp(record, 'createdAt'),
-    credentialId: readSafeId(record, 'credentialId'),
+    credentialId: asCredentialId(readSafeId(record, 'credentialId')),
     expiresAt: readTimestamp(record, 'expiresAt'),
-    idDigest: readSafeId(record, 'idDigest'),
-    memberId: readSafeId(record, 'memberId'),
+    idDigest: asSessionIdDigest(readSafeId(record, 'idDigest')),
+    memberId: asMemberId(readSafeId(record, 'memberId')),
   };
 }
 

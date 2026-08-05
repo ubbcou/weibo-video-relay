@@ -1,6 +1,6 @@
 # 完成成员会话 Web 体验
 
-Status: ready-for-agent
+Status: ready-for-human
 
 ## Scope
 
@@ -25,3 +25,11 @@ Status: ready-for-agent
 ## Comments
 
 - 不提供公开注册、密码登录或公网成员管理界面。
+- 页头新增“个人额度”入口；登录后展示成员名称、成员额度状态和退出操作，访客主流程保持不变。
+- 访问密钥只存在于登录表单的 React 状态与单次 `POST /api/sessions` 请求中；成功后立即清空，不写入 URL、localStorage、sessionStorage 或 IndexedDB。
+- 页面通过 HttpOnly 会话 Cookie 恢复成员状态，并在刷新、页面重新聚焦和模拟网络地址变化后保持登录。
+- 已知成员会话失效时统一恢复为访客并提示重新登录，不区分凭证撤销、成员停用或会话过期等内部原因，也不进行快速无限重试。
+- 新增 3 个成员会话浏览器场景，覆盖登录、刷新保持、网络变化、退出、会话失效、无效密钥和 390px 移动端布局；完整 Playwright 回归 28 项通过。
+- 格式检查、全仓类型检查、21 个单元测试文件（81 项）、全仓构建和秘密扫描通过。
+- 发布候选审查后删除了旧 `taskToken` 的浏览器迁移路径；初始化只保留非敏感任务元数据，任务查询和取消不再从 localStorage 构造 Authorization 请求头。
+- Playwright 回归已验证启动时立即删除遗留 Token 且首次任务请求不发送该秘密。

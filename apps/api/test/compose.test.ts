@@ -112,6 +112,11 @@ describe('Docker Compose degradation boundary', () => {
     expect(backup).toContain('compose start redis');
     expect(backup).toContain('compose start api worker');
     expect(backup).toContain('wait_for_healthy "$service"');
+    expect(backup).toContain('identity-record-counts.txt');
+    expect(backup).toContain("count_identity_records 'identity:v1:member:*'");
+    expect(backup).toContain("count_identity_records 'identity:v1:credential:*'");
+    expect(backup).toContain("count_identity_records 'identity:v1:session:*'");
+    expect(backup).toContain('"$backup_directory/identity-record-counts.txt"');
     expect(backup).not.toContain('compose up -d >/dev/null 2>&1 || true');
   });
 });

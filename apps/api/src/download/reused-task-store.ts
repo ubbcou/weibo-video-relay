@@ -9,11 +9,13 @@ import {
   serializeExpiredTask,
   type ExpiredTaskRecord,
 } from './expired-task-store.js';
-import { createTaskAuthorizationHash } from './task-authorization.js';
+import {
+  parseStoredTaskAuthorization,
+  type StoredTaskAuthorization,
+} from './task-authorization.js';
 
-export interface ReusedTaskRecord {
+export interface ReusedTaskRecord extends StoredTaskAuthorization {
   artifact?: ReusableArtifact;
-  authorizationHash: string;
   cancelled: boolean;
   createdAt: number;
   sourceTaskId: string;
@@ -48,12 +50,14 @@ export async function deleteReusedTask(redis: Redis, taskId: string): Promise<vo
 
 export async function compactExpiredReusedTask(
   redis: Redis,
-  task: Pick<ReusedTaskRecord, 'authorizationHash' | 'taskId'>,
+  task: Pick<ReusedTaskRecord, keyof StoredTaskAuthorization | 'taskId'>,
   expiresAt: number,
 ): Promise<void> {
   const expiredTask: ExpiredTaskRecord = {
     authorizationHash: task.authorizationHash,
+    authorizationVersion: task.authorizationVersion,
     expiresAt,
+    ownerSubject: task.ownerSubject,
   };
   await redis
     .multi()
@@ -81,18 +85,12 @@ function parseReusedTaskRecord(value: unknown): ReusedTaskRecord | null {
     typeof task.sourceTaskId === 'string' &&
     typeof task.taskId === 'string';
   if (!valid) return null;
-
-  const authorizationHash =
-    typeof task.authorizationHash === 'string'
-      ? task.authorizationHash
-      : typeof task.clientIp === 'string' && typeof task.tokenHash === 'string'
-        ? createTaskAuthorizationHash(task.clientIp, task.tokenHash)
-        : undefined;
-  if (!authorizationHash) return null;
+  const authorization = parseStoredTaskAuthorization(task);
+  if (!authorization) return null;
 
   return {
     ...(task.artifact === undefined ? {} : { artifact: task.artifact as ReusableArtifact }),
-    authorizationHash,
+    ...authorization,
     cancelled: task.cancelled as boolean,
     createdAt: task.createdAt as number,
     sourceTaskId: task.sourceTaskId as string,

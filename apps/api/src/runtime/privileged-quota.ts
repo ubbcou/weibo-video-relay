@@ -9,12 +9,17 @@ const DEFAULT_PRIVILEGED_DOWNLOAD_MINUTE_LIMIT = 20;
 const DEFAULT_PRIVILEGED_PREVIEW_DAILY_LIMIT = 200;
 const DEFAULT_PRIVILEGED_PREVIEW_MINUTE_LIMIT = 30;
 
-export interface PrivilegedQuotaPolicy {
-  resolveDownloadRateLimits(clientIp: string): DownloadRateLimits | undefined;
-  resolvePreviewRateLimits(clientIp: string): PreviewRateLimits | undefined;
+export interface QuotaIdentity {
+  clientIp: string;
+  quotaProfileId: string;
 }
 
-export function createPrivilegedQuotaPolicy(environment: NodeJS.ProcessEnv): PrivilegedQuotaPolicy {
+export interface QuotaPolicy {
+  resolveDownloadRateLimits(identity: QuotaIdentity): DownloadRateLimits | undefined;
+  resolvePreviewRateLimits(identity: QuotaIdentity): PreviewRateLimits | undefined;
+}
+
+export function createPrivilegedQuotaPolicy(environment: NodeJS.ProcessEnv): QuotaPolicy {
   const privilegedIps = parseIpList(environment.PRIVILEGED_IPS);
   const downloadLimits = {
     dailyLimit: parsePositiveInteger(
@@ -40,17 +45,18 @@ export function createPrivilegedQuotaPolicy(environment: NodeJS.ProcessEnv): Pri
       DEFAULT_PRIVILEGED_PREVIEW_MINUTE_LIMIT,
     ),
   };
-  const isPrivileged = (clientIp: string) => {
+  const isPrivileged = (identity: QuotaIdentity) => {
+    if (identity.quotaProfileId === 'member') return true;
     try {
-      return privilegedIps.has(normalizeIp(clientIp));
+      return privilegedIps.has(normalizeIp(identity.clientIp));
     } catch {
       return false;
     }
   };
 
   return {
-    resolveDownloadRateLimits: (clientIp) => (isPrivileged(clientIp) ? downloadLimits : undefined),
-    resolvePreviewRateLimits: (clientIp) => (isPrivileged(clientIp) ? previewLimits : undefined),
+    resolveDownloadRateLimits: (identity) => (isPrivileged(identity) ? downloadLimits : undefined),
+    resolvePreviewRateLimits: (identity) => (isPrivileged(identity) ? previewLimits : undefined),
   };
 }
 

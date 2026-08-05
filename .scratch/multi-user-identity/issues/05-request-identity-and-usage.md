@@ -1,6 +1,6 @@
 # 接入请求身份与成员额度
 
-Status: ready-for-agent
+Status: ready-for-human
 
 ## Scope
 
@@ -28,3 +28,9 @@ Status: ready-for-agent
 
 - 首期保留 `PRIVILEGED_IPS` 双轨回退。
 - 本任务不迁移任务所有权格式。
+- 已在 Fastify `onRequest` 生命周期解析并缓存一次 `RequestIdentity`，会话查询、预览和下载路由复用该结果。
+- 预览与下载记账改用稳定 `usageSubject`；成员 `member` 档案使用现有特权额度，访客继续支持默认额度与 `PRIVILEGED_IPS` 双轨特权额度。
+- 访客主体由规范化 IP 的稳定 HMAC 派生，持久化的用量和任务记录不再包含明文 IP；记账内部统一使用 `subject` 领域命名。
+- 任务创建仍保留原 `clientIp` 授权字段，本任务未提前迁移 Task 06 的所有权格式。
+- 验收覆盖同一成员跨 IP/多会话共享、不同成员隔离、访客 IP 隔离、特权 IP 兼容，并确认整份额度验收测试 12 项通过。
+- 格式检查、全仓类型检查、21 个单元测试文件（81 项）、全仓构建、额度验收测试与秘密扫描均通过。

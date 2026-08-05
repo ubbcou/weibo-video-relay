@@ -1,4 +1,13 @@
-import type { AccessKeyCredential, Member, MemberSession, MemberStatus } from './model.js';
+import {
+  compareIdentityRecords,
+  type AccessKeyCredential,
+  type CredentialId,
+  type Member,
+  type MemberId,
+  type MemberSession,
+  type MemberStatus,
+  type SessionIdDigest,
+} from './model.js';
 import type {
   CredentialRevocationResult,
   IdentityRepository,
@@ -6,9 +15,22 @@ import type {
 } from './repository.js';
 
 export class MemoryIdentityRepository implements IdentityRepository {
-  private readonly credentials = new Map<string, AccessKeyCredential>();
-  private readonly members = new Map<string, Member>();
-  private readonly sessions = new Map<string, MemberSession>();
+  private readonly credentials = new Map<CredentialId, AccessKeyCredential>();
+  private readonly members = new Map<MemberId, Member>();
+  private readonly sessions = new Map<SessionIdDigest, MemberSession>();
+
+  async createMemberWithCredential(
+    member: Member,
+    credential: AccessKeyCredential,
+  ): Promise<boolean> {
+    if (credential.memberId !== member.id) {
+      throw new Error('Credential member does not match invited member');
+    }
+    if (this.members.has(member.id) || this.credentials.has(credential.id)) return false;
+    this.members.set(member.id, structuredClone(member));
+    this.credentials.set(credential.id, structuredClone(credential));
+    return true;
+  }
 
   async createSession(session: MemberSession, credentialLastUsedAt: number): Promise<boolean> {
     const credential = this.credentials.get(session.credentialId);
@@ -30,41 +52,37 @@ export class MemoryIdentityRepository implements IdentityRepository {
     return true;
   }
 
-  async deleteSession(idDigest: string): Promise<void> {
+  async deleteSession(idDigest: SessionIdDigest): Promise<void> {
     this.sessions.delete(idDigest);
   }
 
-  async deleteSessionsForCredential(credentialId: string): Promise<number> {
-    return this.deleteSessionsMatching((session) => session.credentialId === credentialId);
-  }
-
-  async deleteSessionsForMember(memberId: string): Promise<number> {
+  async deleteSessionsForMember(memberId: MemberId): Promise<number> {
     return this.deleteSessionsMatching((session) => session.memberId === memberId);
   }
 
-  async getCredential(id: string): Promise<AccessKeyCredential | undefined> {
+  async getCredential(id: CredentialId): Promise<AccessKeyCredential | undefined> {
     return cloneOptional(this.credentials.get(id));
   }
 
-  async getMember(id: string): Promise<Member | undefined> {
+  async getMember(id: MemberId): Promise<Member | undefined> {
     return cloneOptional(this.members.get(id));
   }
 
-  async getSession(idDigest: string): Promise<MemberSession | undefined> {
+  async getSession(idDigest: SessionIdDigest): Promise<MemberSession | undefined> {
     return cloneOptional(this.sessions.get(idDigest));
   }
 
-  async listCredentials(memberId: string): Promise<AccessKeyCredential[]> {
+  async listCredentials(memberId: MemberId): Promise<AccessKeyCredential[]> {
     return [...this.credentials.values()]
       .filter((credential) => credential.memberId === memberId)
       .map((credential) => structuredClone(credential))
-      .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
+      .sort(compareIdentityRecords);
   }
 
   async listMembers(): Promise<Member[]> {
     return [...this.members.values()]
       .map((member) => structuredClone(member))
-      .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
+      .sort(compareIdentityRecords);
   }
 
   async putCredential(credential: AccessKeyCredential): Promise<void> {
@@ -76,7 +94,7 @@ export class MemoryIdentityRepository implements IdentityRepository {
   }
 
   async revokeCredential(
-    id: string,
+    id: CredentialId,
     revokedAt: number,
   ): Promise<CredentialRevocationResult | undefined> {
     const credential = this.credentials.get(id);
@@ -94,7 +112,7 @@ export class MemoryIdentityRepository implements IdentityRepository {
   }
 
   async updateMemberStatus(
-    id: string,
+    id: MemberId,
     status: MemberStatus,
     updatedAt: number,
   ): Promise<MemberStatusUpdateResult | undefined> {

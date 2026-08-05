@@ -84,6 +84,176 @@ footer span {
   gap: 18px;
 }
 
+.identity-trigger {
+  display: inline-flex;
+  min-height: 34px;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid rgba(74, 112, 128, 0.48);
+  color: #39505a;
+  background: transparent;
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition:
+    border-color 160ms ease,
+    color 160ms ease,
+    background-color 160ms ease;
+}
+
+.identity-trigger > span {
+  width: 7px;
+  height: 7px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+}
+
+.identity-trigger:hover,
+.identity-trigger[aria-expanded='true'] {
+  border-color: #b84424;
+  color: #8f351f;
+  background: rgba(248, 250, 246, 0.58);
+}
+
+.identity-trigger.is-member > span {
+  border-color: #3e7d5e;
+  background: #3e7d5e;
+  box-shadow: 0 0 0 3px rgba(62, 125, 94, 0.12);
+}
+
+.identity-trigger:focus-visible {
+  outline: 2px solid #b84424;
+  outline-offset: 3px;
+}
+
+.identity-panel {
+  display: grid;
+  grid-template-columns: minmax(190px, 0.38fr) minmax(0, 1fr);
+  gap: 20px 36px;
+  padding: 18px 20px;
+  border-bottom: 1px solid #aebfba;
+  background:
+    linear-gradient(90deg, rgba(184, 68, 36, 0.07) 0 5px, transparent 5px), rgba(248, 250, 246, 0.5);
+}
+
+.identity-panel-heading {
+  display: grid;
+  align-content: center;
+  gap: 5px;
+}
+
+.identity-panel-heading p {
+  margin: 0;
+  color: #a64229;
+  font-family: 'SFMono-Regular', Consolas, monospace;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+}
+
+.identity-panel-heading span,
+.access-key-form > div > span,
+.member-pass span {
+  color: #526970;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.access-key-form {
+  display: grid;
+  grid-template-columns: minmax(150px, 0.65fr) minmax(220px, 1fr) auto;
+  align-items: end;
+  gap: 12px;
+}
+
+.access-key-form > div {
+  display: grid;
+  gap: 3px;
+}
+
+.access-key-form label {
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.access-key-form .ant-input-affix-wrapper {
+  min-height: 40px;
+  border-color: #829893;
+  background: rgba(248, 250, 246, 0.76);
+  box-shadow: none;
+}
+
+.access-key-form .ant-input-affix-wrapper-focused {
+  border-color: #b84424;
+  box-shadow: 0 0 0 3px rgba(184, 68, 36, 0.14);
+}
+
+.access-key-form .ant-btn {
+  min-height: 40px;
+  padding-inline: 20px;
+  box-shadow: none;
+  font-weight: 650;
+}
+
+.member-pass {
+  display: grid;
+  grid-template-columns: minmax(150px, 0.7fr) minmax(210px, 1fr) auto;
+  align-items: center;
+  gap: 18px;
+}
+
+.member-pass-name,
+.member-pass-quota {
+  display: grid;
+  gap: 2px;
+}
+
+.member-pass strong {
+  font-family: 'Avenir Next', 'PingFang SC', sans-serif;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.member-pass button {
+  min-height: 34px;
+  padding: 6px 14px;
+  border: 1px solid rgba(74, 112, 128, 0.48);
+  color: #39505a;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.member-pass button:hover:not(:disabled) {
+  border-color: #b84424;
+  color: #8f351f;
+}
+
+.member-pass button:focus-visible {
+  outline: 2px solid #b84424;
+  outline-offset: 3px;
+}
+
+.identity-feedback,
+.session-notice {
+  grid-column: 2;
+  margin: -8px 0 0;
+  color: #782d26;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.session-notice {
+  padding: 9px 20px;
+  border-bottom: 1px solid rgba(74, 112, 128, 0.28);
+  color: #39505a;
+  background: rgba(248, 250, 246, 0.58);
+}
+
 .contact-link {
   padding: 7px 10px;
   border: 1px solid rgba(74, 112, 128, 0.48);
@@ -714,6 +884,20 @@ footer p {
 }
 
 @media (max-width: 900px) {
+  .identity-panel,
+  .access-key-form {
+    grid-template-columns: 1fr;
+  }
+
+  .identity-feedback,
+  .session-notice {
+    grid-column: 1;
+  }
+
+  .member-pass {
+    grid-template-columns: 1fr 1fr auto;
+  }
+
   .preview-workspace {
     grid-template-columns: 1fr;
     gap: 42px;
@@ -740,12 +924,33 @@ footer p {
   }
 
   .masthead-actions {
-    gap: 10px;
+    gap: 7px;
+  }
+
+  .identity-trigger {
+    max-width: 142px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
 
   .contact-link {
     padding: 7px 9px;
     text-align: right;
+  }
+
+  .identity-panel {
+    gap: 15px;
+    padding: 16px 14px;
+  }
+
+  .member-pass {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+
+  .member-pass button {
+    width: 100%;
   }
 
   .preview-workspace {

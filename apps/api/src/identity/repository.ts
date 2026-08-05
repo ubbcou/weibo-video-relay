@@ -1,4 +1,12 @@
-import type { AccessKeyCredential, Member, MemberSession, MemberStatus } from './model.js';
+import type {
+  AccessKeyCredential,
+  CredentialId,
+  Member,
+  MemberId,
+  MemberSession,
+  MemberStatus,
+  SessionIdDigest,
+} from './model.js';
 
 export interface CredentialRevocationResult {
   credential: AccessKeyCredential;
@@ -11,20 +19,23 @@ export interface MemberStatusUpdateResult {
 }
 
 export interface IdentityRepository {
+  createMemberWithCredential(member: Member, credential: AccessKeyCredential): Promise<boolean>;
   createSession(session: MemberSession, credentialLastUsedAt: number): Promise<boolean>;
-  deleteSession(idDigest: string): Promise<void>;
-  deleteSessionsForCredential(credentialId: string): Promise<number>;
-  deleteSessionsForMember(memberId: string): Promise<number>;
-  getCredential(id: string): Promise<AccessKeyCredential | undefined>;
-  getMember(id: string): Promise<Member | undefined>;
-  getSession(idDigest: string): Promise<MemberSession | undefined>;
-  listCredentials(memberId: string): Promise<AccessKeyCredential[]>;
+  deleteSession(idDigest: SessionIdDigest): Promise<void>;
+  deleteSessionsForMember(memberId: MemberId): Promise<number>;
+  getCredential(id: CredentialId): Promise<AccessKeyCredential | undefined>;
+  getMember(id: MemberId): Promise<Member | undefined>;
+  getSession(idDigest: SessionIdDigest): Promise<MemberSession | undefined>;
+  listCredentials(memberId: MemberId): Promise<AccessKeyCredential[]>;
   listMembers(): Promise<Member[]>;
   putCredential(credential: AccessKeyCredential): Promise<void>;
   putMember(member: Member): Promise<void>;
-  revokeCredential(id: string, revokedAt: number): Promise<CredentialRevocationResult | undefined>;
+  revokeCredential(
+    id: CredentialId,
+    revokedAt: number,
+  ): Promise<CredentialRevocationResult | undefined>;
   updateMemberStatus(
-    id: string,
+    id: MemberId,
     status: MemberStatus,
     updatedAt: number,
   ): Promise<MemberStatusUpdateResult | undefined>;

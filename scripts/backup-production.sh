@@ -97,6 +97,20 @@ wait_for_healthy() {
   echo "Timed out waiting for $service to recover after backup" >&2
   return 1
 }
+
+count_identity_records() {
+  pattern=$1
+  count=$(compose exec -T redis sh -c 'redis-cli --scan --pattern "$1" | wc -l' sh "$pattern")
+  count=$(printf '%s' "$count" | tr -d '[:space:]')
+  case "$count" in
+    '' | *[!0-9]*)
+      echo "Could not count identity records for backup" >&2
+      return 1
+      ;;
+  esac
+  printf '%s\n' "$count"
+}
+
 trap resume_services EXIT HUP INT TERM
 
 if [ "$deployment_mode" = standalone ]; then
@@ -105,6 +119,15 @@ else
   compose stop edge worker api
 fi
 compose exec -T redis redis-cli SAVE >/dev/null
+
+identity_summary="$backup_directory/identity-record-counts.txt"
+{
+  echo 'schema=identity:v1'
+  printf 'members=%s\n' "$(count_identity_records 'identity:v1:member:*')"
+  printf 'credentials=%s\n' "$(count_identity_records 'identity:v1:credential:*')"
+  printf 'sessions=%s\n' "$(count_identity_records 'identity:v1:session:*')"
+} >"$identity_summary"
+
 compose stop redis
 
 archive_volume() {
@@ -127,11 +150,13 @@ git rev-parse HEAD >"$backup_directory/release.txt"
 if [ "$deployment_mode" = standalone ]; then
   sha256sum \
     "$backup_directory/downloads.tar.gz" \
+    "$backup_directory/identity-record-counts.txt" \
     "$backup_directory/redis-data.tar.gz" \
     "$backup_directory/letsencrypt.tar.gz" >"$backup_directory/SHA256SUMS"
 else
   sha256sum \
     "$backup_directory/downloads.tar.gz" \
+    "$backup_directory/identity-record-counts.txt" \
     "$backup_directory/redis-data.tar.gz" >"$backup_directory/SHA256SUMS"
 fi
 

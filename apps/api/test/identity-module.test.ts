@@ -1,14 +1,20 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { issueAccessKey, parseAccessKey } from '../src/identity/access-key.js';
 import {
   createIdentityModule,
+  createVisitorIdentity,
   InvalidCredentialError,
   MEMBER_SESSION_COOKIE,
   MEMBER_SESSION_TTL_SECONDS,
 } from '../src/identity/identity-module.js';
 import { MemoryIdentityRepository } from '../src/identity/memory-repository.js';
-import type { AccessKeyCredential, Member } from '../src/identity/model.js';
+import {
+  asMemberId,
+  type AccessKeyCredential,
+  type Member,
+  type MemberId,
+} from '../src/identity/model.js';
 
 const now = Date.UTC(2026, 7, 4, 8);
 
@@ -66,30 +72,50 @@ describe('identity module', () => {
       now: now + 2,
     });
     expect(secondSession.identity.usageSubject).toBe(created.identity.usageSubject);
-    expect(secondSession.identity.sessionIdDigest).not.toBe(created.identity.sessionIdDigest);
+    expect(secondSession.setCookie).not.toBe(created.setCookie);
   });
 
   it('uses one generic failure for malformed, unknown, revoked, and suspended credentials', async () => {
     const repository = new MemoryIdentityRepository();
     const issued = await addCredential(repository, 'member-1', 'Mac mini', 3);
     const identity = createIdentityModule(repository);
+    const getCredential = vi.spyOn(repository, 'getCredential');
+    const getMember = vi.spyOn(repository, 'getMember');
     const authenticate = (accessKey: string) =>
       identity.createSession({ accessKey, clientIp: '203.0.113.8', now });
+    const rejectWithUniformLookups = async (accessKey: string) => {
+      getCredential.mockClear();
+      getMember.mockClear();
+      await expect(authenticate(accessKey)).rejects.toBeInstanceOf(InvalidCredentialError);
+      expect(getCredential).toHaveBeenCalledOnce();
+      expect(getMember).toHaveBeenCalledOnce();
+    };
 
-    await expect(authenticate('not-a-key')).rejects.toBeInstanceOf(InvalidCredentialError);
+    await rejectWithUniformLookups('not-a-key');
     const unknown = issueAccessKey(deterministicRandom(4));
-    await expect(authenticate(unknown.accessKey)).rejects.toBeInstanceOf(InvalidCredentialError);
+    await rejectWithUniformLookups(unknown.accessKey);
 
     const credential = await repository.getCredential(issued.credentialId);
     if (!credential) throw new Error('Expected credential');
     await repository.putCredential({ ...credential, status: 'revoked', revokedAt: now });
-    await expect(authenticate(issued.accessKey)).rejects.toBeInstanceOf(InvalidCredentialError);
+    await rejectWithUniformLookups(issued.accessKey);
 
     await repository.putCredential({ ...credential, status: 'active' });
-    const member = await repository.getMember('member-1');
+    const member = await repository.getMember(asMemberId('member-1'));
     if (!member) throw new Error('Expected member');
     await repository.putMember({ ...member, status: 'suspended', updatedAt: now });
-    await expect(authenticate(issued.accessKey)).rejects.toBeInstanceOf(InvalidCredentialError);
+    await rejectWithUniformLookups(issued.accessKey);
+  });
+
+  it('derives stable visitor subjects without embedding the normalized IP address', () => {
+    const first = createVisitorIdentity('2001:0db8:0:0:0:0:0:8', 'visitor-secret');
+    const second = createVisitorIdentity('2001:db8::8', 'visitor-secret');
+
+    expect(first.clientIp).toBe('2001:db8::8');
+    expect(first.usageSubject).toBe(second.usageSubject);
+    expect(first.taskOwner).toBe(first.usageSubject);
+    expect(first.usageSubject).toMatch(/^visitor:[A-Za-z0-9_-]{43}$/);
+    expect(first.usageSubject).not.toContain(first.clientIp);
   });
 
   it('invalidates existing sessions when their member or credential is revoked', async () => {
@@ -130,7 +156,7 @@ describe('identity module', () => {
       }),
     ).resolves.toMatchObject({ kind: 'member', memberId: 'member-1' });
 
-    const member = await repository.getMember('member-1');
+    const member = await repository.getMember(asMemberId('member-1'));
     if (!member) throw new Error('Expected member');
     await repository.putMember({ ...member, status: 'suspended', updatedAt: now + 2 });
     await expect(
@@ -154,6 +180,7 @@ describe('identity module', () => {
       now,
     });
     const cookieHeader = created.setCookie.split(';')[0];
+    const expectedVisitor = createVisitorIdentity('2001:db8::8');
 
     await expect(
       identity.resolveRequest({
@@ -164,7 +191,7 @@ describe('identity module', () => {
     ).resolves.toMatchObject({
       clientIp: '2001:db8::8',
       kind: 'visitor',
-      usageSubject: 'visitor:ip:2001:db8::8',
+      usageSubject: expectedVisitor.usageSubject,
     });
 
     const recreated = await identity.createSession({
@@ -173,7 +200,7 @@ describe('identity module', () => {
       now: now + 1,
     });
     const recreatedCookie = recreated.setCookie.split(';')[0];
-    const revoked = await identity.revokeSession({ cookieHeader: recreatedCookie, now: now + 2 });
+    const revoked = await identity.revokeSession({ cookieHeader: recreatedCookie });
     expect(revoked.setCookie).toContain(`${MEMBER_SESSION_COOKIE}=;`);
     expect(revoked.setCookie).toContain('Max-Age=0');
     await expect(
@@ -188,10 +215,11 @@ describe('identity module', () => {
 
 async function addCredential(
   repository: MemoryIdentityRepository,
-  memberId: string,
+  memberIdValue: string,
   label: string,
   seed: number,
 ) {
+  const memberId: MemberId = asMemberId(memberIdValue);
   const member: Member = {
     createdAt: now,
     displayName: '测试成员',

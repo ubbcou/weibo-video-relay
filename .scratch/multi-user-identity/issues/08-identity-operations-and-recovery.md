@@ -1,6 +1,6 @@
 # 完成身份运维与恢复演练
 
-Status: ready-for-agent
+Status: ready-for-human
 
 ## Scope
 
@@ -25,3 +25,10 @@ Status: ready-for-agent
 ## Comments
 
 - 实际生产恢复演练和变更审批放在 `09-dual-track-production-rollout`。
+- 新增 `docs/identity-operations.md`，覆盖成员创建、凭证签发、设备丢失、凭证撤销、成员停用/恢复、全部会话撤销、重启检查、备份恢复和秘密泄漏处置。
+- `wb-identity` 运行手册明确限定在云控制台、受控私网或服务器本地终端的运行中 API 容器内执行；所有日常身份变更无需重建镜像或重启服务。
+- 生产备份新增 `identity-record-counts.txt`，只记录 `identity:v1` 的成员、凭证和会话数量，不输出 ID、Redis 键、摘要或秘密，并纳入 `SHA256SUMS`。
+- 新增真实 Redis AOF 数据卷归档与全新卷恢复验收，确认成员状态、有效/撤销凭证和备份时有效会话按原状态恢复。
+- 重启恢复验收现同时覆盖 API、Redis、Worker、任务、额度和身份；有效成员会话跨 IP 保持，撤销凭证与停用成员继续拒绝，核心服务恢复后 readiness 返回 200。
+- 格式、全仓类型、21 个单元测试文件（81 项）、全仓构建、Compose 检查、14 个验收测试文件（118 项）、Shell 语法检查、`git diff --check` 和秘密扫描通过。
+- 发布候选修复回归加入遗留记账清理场景后，完整验收为 14 个文件、119 项，并与 28 项 Playwright 场景一同通过 `pnpm check`。

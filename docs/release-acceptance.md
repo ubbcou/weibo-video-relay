@@ -30,7 +30,7 @@ DNS 状态、证书续期结果、备份位置、冒烟结果和监控确认。�
 pnpm check
 ```
 
-验收范围包括格式、类型、构建、单元测试、Docker Compose、HTTP/Redis/Worker 验收和 18 个
+验收范围包括格式、类型、构建、单元测试、Docker Compose、HTTP/Redis/Worker 验收和 28 个
 Playwright 场景。受控测试负责稳定覆盖真实上游不适合触发的边界：
 
 - `preview.acceptance.test.ts`：逐跳 SSRF、DNS 重绑定、20 秒解析超时和格式降档；
@@ -39,6 +39,7 @@ Playwright 场景。受控测试负责稳定覆盖真实上游不适合触发的
 - `disk-pressure.acceptance.test.ts`：80% 拒绝、90% 暂停和恢复；
 - `file-lifecycle.acceptance.test.ts`：文件复用、30 分钟过期和启动对账；
 - `recovery-observability.acceptance.test.ts`：API、Worker、Redis 恢复和日志脱敏；
+- `identity-backup-recovery.acceptance.test.ts`：身份 AOF 卷归档、全新卷恢复及成员、凭证、会话状态；
 - Playwright：输入、预览、创建、进度、下载、取消和刷新恢复。
 
 ## 3. 真实微博与浏览器冒烟
@@ -97,8 +98,9 @@ ORIGIN_IP=101.35.246.254 \
 
 ## 5. 重启恢复
 
-先创建一个已完成且仍有效的任务，私下保留任务 ID 与 Token。依次重启单个服务，每一步都等待
-`/api/health/ready` 恢复，再检查同一任务：
+先创建一个已完成且仍有效的任务，并准备一个有效成员会话、一个已撤销凭证和一个已停用成员。
+私下保留任务凭证，不导出成员会话 Cookie。依次重启单个服务，每一步都等待 `/api/health/ready`
+恢复，再检查同一任务和身份状态：
 
 ```bash
 docker compose \
@@ -112,7 +114,8 @@ docker compose \
 ```
 
 重启前后的额度快照必须一致；任务仍为 completed；授权 Range 仍可读取同一文件。Worker 重启期间
-的活动任务应由既有 stalled 恢复逻辑处理，不创建第二份授权或重复计入额度。
+的活动任务应由既有 stalled 恢复逻辑处理，不创建第二份授权或重复计入额度。有效成员会话仍解析
+为同一成员；已撤销凭证和已停用成员仍统一拒绝登录；成员与凭证列表和重启前一致。
 
 ## 6. 发布前备份
 
@@ -126,11 +129,14 @@ latest_backup=$(find /opt/wb-ifnet/backups -mindepth 1 -maxdepth 1 -type d | sor
 cd "$latest_backup"
 sha256sum -c SHA256SUMS
 cat release.txt
+cat identity-record-counts.txt
 ```
 
 脚本停止写入、执行 Redis `SAVE`、同时归档 Redis 和 downloads，然后通过 `docker compose start`
 恢复原有容器和原有镜像，并等待核心服务健康。`.env.production`、`/etc/letsencrypt` 和
-`cloudflare.ini` 仍需进入独立的加密密钥备份。
+`cloudflare.ini` 仍需进入独立的加密密钥备份。身份计数文件只允许包含 schema、成员数、凭证数和
+会话数，且必须进入 `SHA256SUMS`；不得包含 ID、摘要、Redis 键或秘密。详细操作见
+[身份运维与恢复运行手册](./identity-operations.md)。
 
 ## 7. 正式发布
 

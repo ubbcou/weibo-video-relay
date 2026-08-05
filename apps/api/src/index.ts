@@ -46,9 +46,7 @@ const storagePressure = createStoragePressureInspector(downloadsDirectory, exter
   pauseUsedPercent: parseOptionalPositiveNumber(process.env.DISK_PAUSE_USED_PERCENT),
   rejectUsedPercent: parseOptionalPositiveNumber(process.env.DISK_REJECT_USED_PERCENT),
 });
-const accounting = createRedisDownloadAccountingStore(redis, 'download-accounting', {
-  resolveRateLimits: privilegedQuota.resolveDownloadRateLimits,
-});
+const accounting = createRedisDownloadAccountingStore(redis, 'download-accounting');
 const downloadTasks = createBullDownloadTaskService(redis, {
   accounting,
   downloadsDirectory,
@@ -67,15 +65,17 @@ const app = buildApp({
     storagePressure,
   }),
   externalServices,
-  identity: createIdentityModule(new RedisIdentityRepository(redis)),
+  identity: createIdentityModule(new RedisIdentityRepository(redis), {
+    visitorSubjectSecret: previewTokenSecret,
+  }),
   downloadTasks,
   logIpSecret: previewTokenSecret,
   observability,
-  previewProtection: createRedisPreviewProtectionStore(redis, 'preview-protection', {
-    resolveRateLimits: privilegedQuota.resolvePreviewRateLimits,
-  }),
+  previewProtection: createRedisPreviewProtectionStore(redis, 'preview-protection'),
   previewTokenSecret,
+  quotaPolicy: privilegedQuota,
   sessionAttemptLimiter: createRedisSessionAttemptLimiter(redis),
+  visitorSubjectSecret: previewTokenSecret,
 });
 
 async function shutdown(signal: string): Promise<void> {

@@ -4,7 +4,7 @@
 
 受邀成员拥有稳定额度，并且在 IPv4、设备或网络发生变化后仍能访问自己的下载任务。未登录访客继续直接使用服务，并保持现有的 IP 维度行为。
 
-首个生产版本支持独立管理成员、一名成员拥有多个凭证、可撤销浏览器会话、多设备共享成员额度，以及访客 IP 回退。首期不提供公开注册、密码、邮件找回、公开管理界面或社交登录。
+首个生产版本支持独立管理成员、一名成员拥有多个凭证、可撤销浏览器会话、多设备共享成员额度，以及未登录访客访问。首期不提供公开注册、密码、邮件找回、公开管理界面或社交登录。
 
 ## 领域模型
 
@@ -14,7 +14,7 @@
 成员 * ── 1 额度档案
 用量主体 1 ── * 下载任务
 
-用量主体 = 成员 ID | 访客网络地址
+用量主体 = 成员 ID | 访客网络地址 HMAC
 ```
 
 ### 成员
@@ -39,7 +39,7 @@ interface AccessKeyCredential {
   id: string;
   memberId: string;
   label: string;
-  secretHash: string;
+  secretDigest: string;
   status: 'active' | 'revoked';
   createdAt: number;
   lastUsedAt?: number;
@@ -53,7 +53,7 @@ interface AccessKeyCredential {
 
 ```ts
 interface MemberSession {
-  idHash: string;
+  idDigest: string;
   memberId: string;
   credentialId: string;
   createdAt: number;
@@ -82,15 +82,14 @@ type RequestIdentity =
       taskOwner: string;
       quotaProfileId: string;
       clientIp: string;
-      sessionIdHash: string;
     };
 ```
 
-访客的 `usageSubject` 和 `taskOwner` 由规范化网络地址派生；成员则由不可变成员 ID 派生。原始 IP 仅用于滥用控制和隐私保护后的可观测性。
+访客的 `usageSubject` 和 `taskOwner` 由规范化网络地址经过服务端秘密 HMAC 后派生；成员则由不可变成员 ID 派生。原始 IP 只存在于当前请求身份中，用于滥用控制和隐私保护后的可观测性，不写入用量或任务持久化记录。
 
 ## 模块接缝
 
-调用方只使用一个深身份模块。凭证解析、常量时间校验、Redis 布局、Cookie 构造、成员停用、会话过期和旧 IP 回退都隐藏在其实现内部。
+调用方只使用一个深身份模块。凭证解析、常量时间校验、Redis 布局、Cookie 构造、成员停用、会话过期和访客主体派生都隐藏在其实现内部。
 
 ```ts
 interface IdentityModule {
@@ -106,7 +105,7 @@ interface IdentityModule {
     now: number;
   }): Promise<SessionResult>;
 
-  revokeSession(input: { cookieHeader?: string; now: number }): Promise<void>;
+  revokeSession(input: { cookieHeader?: string }): Promise<void>;
 }
 ```
 
@@ -162,6 +161,7 @@ sudo docker exec wb-ifnet-api-1 wb-identity <命令参数>
 ```
 
 ```text
+wb-identity member invite --name <显示名称> --device <设备名称>
 wb-identity member create --name <显示名称> --profile member
 wb-identity member list
 wb-identity member suspend <成员 ID>
@@ -213,7 +213,7 @@ interface QuotaPolicy {
 
 ## 任务所有权迁移
 
-当前任务直接绑定 `clientIp`。新任务记录增加带版本的所有者主体：
+旧任务格式直接绑定 `clientIp`；当前版本的新任务记录只使用带版本的所有者主体：
 
 ```ts
 interface TaskOwnershipV2 {
@@ -224,13 +224,11 @@ interface TaskOwnershipV2 {
 
 任务访问必须同时具备现有的任务秘密，以及与当前请求相符的 `taskOwner`。因此，成员更换网络后仍可访问任务，但其他已登录成员不能访问该任务。
 
-迁移期间：
+发布切换后只接受 V2 所有权：
 
-1. 新代码优先读取 V2 所有权。
-2. 旧队列任务以及复用、过期任务记录回退到原有 IP 授权。
-3. 所有新写入只使用 V2 所有权。
-4. 旧格式兼容时间必须超过任务和制品的最大保留期。
-5. 只有生产状态确认不存在旧任务记录后，才能移除兼容逻辑。
+1. 所有新任务及复用、过期、取消记录只写入 V2 所有权。
+2. 缺少 `authorizationVersion: 2` 或 `ownerSubject` 的旧记录统一失效，不回退到 IP 授权。
+3. 遗留 BullMQ 任务和文件记录仍会被生命周期清理安全释放，但不会生成可访问的授权状态。
 
 ## Web 体验
 
@@ -254,7 +252,7 @@ interface TaskOwnershipV2 {
 7. 全部会话撤销无需重启容器即可生效。
 8. 会话 Cookie 使用 `__Host-` 前缀，前端 JavaScript 无法读取。
 9. 认证失败不能泄漏成员或凭证是否存在。
-10. 日志仅在运维确有必要时记录成员 ID，绝不记录访问密钥或会话值。
+10. 日志仅在运维确有必要时记录成员 ID，绝不记录访问密钥、凭证 ID 或会话值。
 11. 访客继续采用现有的可信代理和规范化 IP 行为。
 12. 成员身份不能绕过全局容量或磁盘安全限制。
 
@@ -292,15 +290,16 @@ interface TaskOwnershipV2 {
 
 - 在排队、复用、完成、过期和取消任务记录中写入稳定所有者主体。
 - 通过任务秘密加任务所有者授权任务查询、取消和下载。
-- 读取旧 IP 所有权记录，但不主动重写。
+- 只读取 V2 所有权；旧 IP 所有权记录发布后直接失效。
+- 安全清理遗留队列任务及文件，不为其生成授权记录。
 
 验证：
 
 - 成员可以在下载过程中更换 IP。
 - 其他成员即使持有任务 URL 也会被拒绝。
 - 访客更换 IP 后继续保持现有拒绝行为。
-- 旧任务夹具仍按原规则访问。
-- 恢复与文件生命周期测试同时覆盖两种所有权版本。
+- 旧任务夹具无法访问，但生命周期清理不会阻断启动。
+- 恢复与文件生命周期测试只保留 V2 授权路径，并覆盖遗留记录清理。
 
 ### 增量四：Web 与运维
 
@@ -324,7 +323,7 @@ interface TaskOwnershipV2 {
 ### 增量六：退役 IP 特权
 
 - 只有两个回滚候选均支持成员身份后，才能清空 `PRIVILEGED_IPS`。
-- 至少观察一个完整额度日切换周期，以及最长旧任务保留周期。
+- 至少观察一个完整额度日切换周期，并确认遗留任务和制品已完成安全清理。
 - 在后续版本删除 IP 特权解析器和旧配置，但继续保留基于 IP 的访客身份。
 
 ## 生产验收标准

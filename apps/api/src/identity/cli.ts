@@ -1,4 +1,5 @@
 import type { IdentityAdministration } from './administration.js';
+import { asCredentialId, asMemberId } from './model.js';
 
 export interface IdentityCliDependencies {
   administration: IdentityAdministration;
@@ -9,6 +10,7 @@ export interface IdentityCliDependencies {
 
 export const IDENTITY_CLI_USAGE = [
   'Usage:',
+  '  wb-identity member invite --name <display-name> --device <device-name>',
   '  wb-identity member create --name <display-name> --profile member',
   '  wb-identity member list',
   '  wb-identity member suspend <member-id>',
@@ -29,6 +31,17 @@ export async function runIdentityCli(
       return 0;
     }
     const [resource, action, id, ...options] = arguments_;
+    if (resource === 'member' && action === 'invite') {
+      const allOptions = [id, ...options];
+      return output(
+        dependencies,
+        await dependencies.administration.inviteMember({
+          deviceLabel: readOption(allOptions, '--device'),
+          displayName: readOption(allOptions, '--name'),
+          now: dependencies.now(),
+        }),
+      );
+    }
     if (resource === 'member' && action === 'create') {
       const allOptions = [id, ...options];
       const displayName = readOption(allOptions, '--name');
@@ -49,7 +62,7 @@ export async function runIdentityCli(
       return output(
         dependencies,
         await dependencies.administration.setMemberStatus(
-          id,
+          asMemberId(id),
           action === 'suspend' ? 'suspended' : 'active',
           dependencies.now(),
         ),
@@ -58,7 +71,7 @@ export async function runIdentityCli(
     if (resource === 'credential' && action === 'issue' && id) {
       const issued = await dependencies.administration.issueCredential({
         label: readOption(options, '--label'),
-        memberId: id,
+        memberId: asMemberId(id),
         now: dependencies.now(),
       });
       dependencies.stdout(
@@ -67,17 +80,20 @@ export async function runIdentityCli(
       return 0;
     }
     if (resource === 'credential' && action === 'list' && id) {
-      return output(dependencies, await dependencies.administration.listCredentials(id));
+      return output(
+        dependencies,
+        await dependencies.administration.listCredentials(asMemberId(id)),
+      );
     }
     if (resource === 'credential' && action === 'revoke' && id) {
       return output(
         dependencies,
-        await dependencies.administration.revokeCredential(id, dependencies.now()),
+        await dependencies.administration.revokeCredential(asCredentialId(id), dependencies.now()),
       );
     }
     if (resource === 'session' && action === 'revoke-all' && id) {
       return output(dependencies, {
-        deleted: await dependencies.administration.revokeAllSessions(id),
+        deleted: await dependencies.administration.revokeAllSessions(asMemberId(id)),
         memberId: id,
       });
     }

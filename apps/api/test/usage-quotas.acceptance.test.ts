@@ -8,6 +8,10 @@ import { Redis } from 'ioredis';
 
 import { createRedisDownloadAccountingStore } from '@ifnet/download-accounting';
 
+import { createIdentityAdministration } from '../src/identity/administration.js';
+import { createIdentityModule } from '../src/identity/identity-module.js';
+import { MemoryIdentityRepository } from '../src/identity/memory-repository.js';
+import { createPrivilegedQuotaPolicy } from '../src/runtime/privileged-quota.js';
 import { createSuccessfulExternalServices } from './support/external-services.js';
 import { createHttpHarness, type HttpHarness } from './support/http-harness.js';
 import {
@@ -107,11 +111,11 @@ describe('download usage quotas', () => {
         const taskId = randomUUID();
         const admission = await accounting.admit({
           cacheKey: `privileged-video-${attempt}:mp4-1080p`,
-          clientIp: privilegedIp,
           estimatedBytes: 120 * 1024 ** 2,
           now,
           pendingExpiresAt: now + 30_000,
           taskId,
+          usageSubject: privilegedIp,
         });
         expect(admission.allowed).toBe(true);
         await accounting.commitAdmission(taskId);
@@ -125,16 +129,195 @@ describe('download usage quotas', () => {
       expect(
         await accounting.admit({
           cacheKey: 'privileged-video-limited:mp4-1080p',
-          clientIp: privilegedIp,
           estimatedBytes: 120 * 1024 ** 2,
           now,
           pendingExpiresAt: now + 30_000,
           taskId: randomUUID(),
+          usageSubject: privilegedIp,
         }),
       ).toMatchObject({ allowed: false, limit: 'minute' });
     } finally {
       redis.disconnect();
     }
+  });
+
+  it('shares member preview and download usage across IPs and sessions while isolating other subjects', async () => {
+    const now = Date.UTC(2026, 7, 5, 8);
+    const repository = new MemoryIdentityRepository();
+    const administration = createIdentityAdministration(repository);
+    const firstMember = await administration.createMember({ displayName: '成员一', now });
+    const secondMember = await administration.createMember({ displayName: '成员二', now });
+    const firstCredential = await administration.issueCredential({
+      label: '设备一',
+      memberId: firstMember.id,
+      now,
+    });
+    const secondCredential = await administration.issueCredential({
+      label: '设备二',
+      memberId: firstMember.id,
+      now,
+    });
+    const isolatedCredential = await administration.issueCredential({
+      label: '隔离设备',
+      memberId: secondMember.id,
+      now,
+    });
+    const baseIdentity = createIdentityModule(repository);
+    let resolveCalls = 0;
+    const identity = {
+      ...baseIdentity,
+      resolveRequest: async (input: Parameters<typeof baseIdentity.resolveRequest>[0]) => {
+        resolveCalls += 1;
+        return baseIdentity.resolveRequest(input);
+      },
+    };
+    const firstSession = sessionCookie(
+      (
+        await identity.createSession({
+          accessKey: firstCredential.accessKey,
+          clientIp: '203.0.113.10',
+          now,
+        })
+      ).setCookie,
+    );
+    const secondSession = sessionCookie(
+      (
+        await identity.createSession({
+          accessKey: secondCredential.accessKey,
+          clientIp: '203.0.113.11',
+          now,
+        })
+      ).setCookie,
+    );
+    const isolatedSession = sessionCookie(
+      (
+        await identity.createSession({
+          accessKey: isolatedCredential.accessKey,
+          clientIp: '203.0.113.12',
+          now,
+        })
+      ).setCookie,
+    );
+    const privilegedVisitorIp = '203.0.113.99';
+    const quotaPolicy = createPrivilegedQuotaPolicy({
+      PRIVILEGED_DOWNLOAD_DAILY_LIMIT: '2',
+      PRIVILEGED_DOWNLOAD_MINUTE_LIMIT: '2',
+      PRIVILEGED_IPS: privilegedVisitorIp,
+      PRIVILEGED_PREVIEW_DAILY_LIMIT: '2',
+      PRIVILEGED_PREVIEW_MINUTE_LIMIT: '2',
+    });
+    const harness = await createHttpHarness({
+      externalServices: createSuccessfulExternalServices({ now: vi.fn(() => now) }),
+      identity,
+      quotaPolicy,
+      workerEnvironment: {
+        FFMPEG_PATH: join(fixtureDirectory, 'fake-ffmpeg.mjs'),
+        YT_DLP_PATH: join(fixtureDirectory, 'fake-yt-dlp.mjs'),
+      },
+    });
+    harnesses.push(harness);
+
+    const beforeResolve = resolveCalls;
+    const firstPreview = await createPreview(
+      harness,
+      firstSession,
+      '203.0.113.20',
+      '5054085358092301',
+    );
+    expect(resolveCalls).toBe(beforeResolve + 1);
+    expect(firstPreview.statusCode).toBe(200);
+    expect(firstPreview.json().quota).toMatchObject({ dailyRemaining: 1, minuteRemaining: 1 });
+
+    const secondPreview = await createPreview(
+      harness,
+      secondSession,
+      '198.51.100.20',
+      '5054085358092302',
+    );
+    expect(secondPreview.statusCode).toBe(200);
+    expect(secondPreview.json().quota).toMatchObject({ dailyRemaining: 0, minuteRemaining: 0 });
+
+    const changedIpPreview = await createPreview(
+      harness,
+      firstSession,
+      '192.0.2.20',
+      '5054085358092303',
+    );
+    expect(changedIpPreview.statusCode).toBe(429);
+    expect(changedIpPreview.json()).toMatchObject({
+      error: { code: 'PREVIEW_MINUTE_LIMIT' },
+      quota: { dailyRemaining: 0, minuteRemaining: 0 },
+    });
+
+    const isolatedPreview = await createPreview(
+      harness,
+      isolatedSession,
+      '203.0.113.21',
+      '5054085358092304',
+    );
+    expect(isolatedPreview.statusCode).toBe(200);
+    expect(isolatedPreview.json().quota).toMatchObject({ dailyRemaining: 1, minuteRemaining: 1 });
+
+    const visitorPreview = await createPreview(
+      harness,
+      undefined,
+      '203.0.113.30',
+      '5054085358092305',
+    );
+    expect(visitorPreview.json().quota).toMatchObject({ dailyRemaining: 19, minuteRemaining: 9 });
+    const otherVisitorPreview = await createPreview(
+      harness,
+      undefined,
+      '203.0.113.31',
+      '5054085358092306',
+    );
+    expect(otherVisitorPreview.json().quota).toMatchObject({
+      dailyRemaining: 19,
+      minuteRemaining: 9,
+    });
+    const privilegedVisitorPreview = await createPreview(
+      harness,
+      undefined,
+      privilegedVisitorIp,
+      '5054085358092307',
+    );
+    expect(privilegedVisitorPreview.json().quota).toMatchObject({
+      dailyRemaining: 1,
+      minuteRemaining: 1,
+    });
+
+    const previewToken = firstPreview.json().previewToken as string;
+    const firstTask = await createTaskWithSession(
+      harness,
+      previewToken,
+      firstSession,
+      '203.0.113.20',
+    );
+    expect(firstTask.statusCode).toBe(201);
+
+    const secondTask = await createTaskWithSession(
+      harness,
+      previewToken,
+      secondSession,
+      '198.51.100.20',
+    );
+    expect(secondTask.statusCode).toBe(201);
+    expect(await getQuotaWithSession(harness, firstSession, '192.0.2.20')).toMatchObject({
+      dailyRemaining: 0,
+      minuteRemaining: 0,
+    });
+    expect(await getQuotaWithSession(harness, isolatedSession, '203.0.113.21')).toMatchObject({
+      dailyRemaining: 2,
+      minuteRemaining: 2,
+    });
+    expect(await getQuota(harness, '203.0.113.30')).toMatchObject({
+      dailyRemaining: 5,
+      minuteRemaining: 5,
+    });
+    expect(await getQuota(harness, privilegedVisitorIp)).toMatchObject({
+      dailyRemaining: 2,
+      minuteRemaining: 2,
+    });
   });
 
   it('reconciles an expired admission left behind before BullMQ enqueue', async () => {
@@ -147,11 +330,11 @@ describe('download usage quotas', () => {
     try {
       const admission = await accounting.admit({
         cacheKey: 'abandoned-video:mp4-1080p',
-        clientIp,
         estimatedBytes: 120 * 1024 ** 2,
         now,
         pendingExpiresAt: Date.now() - 1,
         taskId: randomUUID(),
+        usageSubject: clientIp,
       });
       expect(admission.allowed).toBe(true);
       expect((await accounting.getQuota(clientIp, now)).globalBytesRemaining).toBe(
@@ -163,6 +346,76 @@ describe('download usage quotas', () => {
         globalBytesRemaining: 10 * 1024 ** 3,
         minuteRemaining: 5,
       });
+    } finally {
+      redis.disconnect();
+    }
+  });
+
+  it('cleans pre-V2 accounting records that still use IP queue field names', async () => {
+    const now = Date.now();
+    const harness = await createQuotaHarness(() => now);
+    harnesses.push(harness);
+    const redis = new Redis(harness.redisUrl, { maxRetriesPerRequest: 1 });
+    const accounting = createRedisDownloadAccountingStore(redis);
+    const minuteKey = 'download-accounting:quota:minute:legacy:minute';
+    const dailyKey = 'download-accounting:quota:daily:legacy:day';
+    const bytesKey = 'download-accounting:bytes:legacy-day';
+    const globalQueuedKey = 'download-accounting:queued:global';
+    const ipQueuedKey = 'download-accounting:queued:ip:legacy';
+    const globalOutstandingKey = 'download-accounting:outstanding:global';
+    const ipOutstandingKey = 'download-accounting:outstanding:ip:legacy';
+    const pendingAdmissionsKey = 'download-accounting:admissions:pending';
+
+    async function seedLegacyTask(taskId: string, state: 'pending' | 'queued') {
+      const taskKey = `download-accounting:task:${taskId}`;
+      await redis
+        .multi()
+        .set(minuteKey, 1)
+        .set(dailyKey, 1)
+        .set(bytesKey, 1024)
+        .zadd(globalQueuedKey, now, taskId)
+        .zadd(ipQueuedKey, now, taskId)
+        .zadd(globalOutstandingKey, now, taskId)
+        .zadd(ipOutstandingKey, now, taskId)
+        .zadd(pendingAdmissionsKey, now, taskId)
+        .hset(taskKey, {
+          artifactKey: `download-accounting:artifact:${taskId}`,
+          bytesKey,
+          cacheHit: '0',
+          dailyKey,
+          followerKey: '',
+          generationKey: `download-accounting:generation:${taskId}`,
+          globalOutstandingKey,
+          globalQueuedKey,
+          ipOutstandingKey,
+          ipQueuedKey,
+          minuteKey,
+          pendingAdmissionsKey,
+          reservation: '1024',
+          state,
+        })
+        .exec();
+      return taskKey;
+    }
+
+    try {
+      const pendingTaskId = randomUUID();
+      const pendingTaskKey = await seedLegacyTask(pendingTaskId, 'pending');
+      await expect(accounting.rollbackAdmission(pendingTaskId)).resolves.toBeUndefined();
+      expect(await redis.exists(pendingTaskKey)).toBe(0);
+      expect(await redis.zscore(ipQueuedKey, pendingTaskId)).toBeNull();
+      expect(await redis.zscore(ipOutstandingKey, pendingTaskId)).toBeNull();
+
+      const queuedTaskId = randomUUID();
+      const queuedTaskKey = await seedLegacyTask(queuedTaskId, 'queued');
+      await expect(accounting.markActive(queuedTaskId)).resolves.toBeUndefined();
+      expect(await accounting.getTaskState(queuedTaskId)).toBe('active');
+      expect(await redis.zscore(ipQueuedKey, queuedTaskId)).toBeNull();
+
+      await expect(accounting.settleFailed(queuedTaskId)).resolves.toBeUndefined();
+      expect(await accounting.getTaskState(queuedTaskId)).toBe('settled');
+      expect(await redis.zscore(ipOutstandingKey, queuedTaskId)).toBeNull();
+      expect(await redis.exists(queuedTaskKey)).toBe(1);
     } finally {
       redis.disconnect();
     }
@@ -656,8 +909,38 @@ async function createPreviewToken(
   return preview.json().previewToken as string;
 }
 
+function createPreview(
+  harness: HttpHarness,
+  cookie: string | undefined,
+  remoteAddress: string,
+  videoId: string,
+) {
+  return harness.app.inject({
+    headers: cookie ? { cookie } : undefined,
+    method: 'POST',
+    payload: { url: `https://weibo.com/tv/show/1034:${videoId}` },
+    remoteAddress,
+    url: '/api/previews',
+  });
+}
+
 function createTask(harness: HttpHarness, previewToken: string, remoteAddress: string) {
   return harness.app.inject({
+    method: 'POST',
+    payload: { previewToken },
+    remoteAddress,
+    url: '/api/tasks',
+  });
+}
+
+function createTaskWithSession(
+  harness: HttpHarness,
+  previewToken: string,
+  cookie: string,
+  remoteAddress: string,
+) {
+  return harness.app.inject({
+    headers: { cookie },
     method: 'POST',
     payload: { previewToken },
     remoteAddress,
@@ -689,6 +972,28 @@ async function getQuota(harness: HttpHarness, remoteAddress: string) {
     resetsAt: string;
     storageBytesRemaining: number;
   };
+}
+
+async function getQuotaWithSession(harness: HttpHarness, cookie: string, remoteAddress: string) {
+  const response = await harness.app.inject({
+    headers: { cookie },
+    method: 'GET',
+    remoteAddress,
+    url: '/api/tasks/quota',
+  });
+  expect(response.statusCode).toBe(200);
+  return response.json() as {
+    dailyRemaining: number;
+    globalBytesRemaining: number;
+    globalQueueRemaining: number;
+    minuteRemaining: number;
+    resetsAt: string;
+    storageBytesRemaining: number;
+  };
+}
+
+function sessionCookie(setCookie: string): string {
+  return setCookie.split(';', 1)[0] ?? '';
 }
 
 async function waitForTerminalTask(

@@ -4,6 +4,7 @@ import type { StructuredLogger } from '@ifnet/observability';
 
 import { InvalidCredentialError, type IdentityModule } from './identity-module.js';
 import type { MemberIdentity, RequestIdentity } from './model.js';
+import { requestIdentityOf } from './request-identity-http.js';
 import type { SessionAttemptLimiter } from './session-attempt-limiter.js';
 
 export interface IdentitySessionHttpDependencies {
@@ -74,17 +75,7 @@ export function registerIdentitySessionRoutes(
 
   app.get('/api/session', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
-    try {
-      const identity = await dependencies.identity.resolveRequest({
-        clientIp: request.ip,
-        cookieHeader: request.headers.cookie,
-        now: dependencies.now(),
-      });
-      return reply.code(200).send(identitySummary(identity));
-    } catch (error) {
-      logUnavailable(dependencies, request.ip, error);
-      return sendIdentityUnavailable(reply);
-    }
+    return reply.code(200).send(identitySummary(requestIdentityOf(request)));
   });
 
   app.delete('/api/session', async (request, reply) => {
@@ -93,7 +84,6 @@ export function registerIdentitySessionRoutes(
     try {
       const result = await dependencies.identity.revokeSession({
         cookieHeader: request.headers.cookie,
-        now: dependencies.now(),
       });
       dependencies.observability.info('identity.session_revoked', {
         clientIpHash: dependencies.clientIpHash(request.ip),

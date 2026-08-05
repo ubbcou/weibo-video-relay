@@ -7,12 +7,22 @@ import { Redis } from 'ioredis';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { issueAccessKey } from '../src/identity/access-key.js';
+import { asMemberId, asSessionIdDigest, type Member } from '../src/identity/model.js';
 import { RedisIdentityRepository } from '../src/identity/redis-repository.js';
 import { createRedisSessionAttemptLimiter } from '../src/identity/session-attempt-limiter.js';
 
 const execFileAsync = promisify(execFile);
 const containerName = `ifnet-identity-${randomUUID()}`;
 let redis: Redis;
+
+const MEMBER_ONE = asMemberId('member-1');
+const MEMBER_SHORT = asMemberId('member-short');
+const SESSION_DIGEST_ONE = asSessionIdDigest('session-digest-1');
+const SESSION_FIRST = asSessionIdDigest('session-first');
+const SESSION_SECOND = asSessionIdDigest('session-second');
+const SESSION_SHORT = asSessionIdDigest('session-short');
+const SESSION_DIGEST_TWO = asSessionIdDigest('session-digest-2');
+const SESSION_DIGEST_THREE = asSessionIdDigest('session-digest-3');
 
 describe('Redis identity repository', () => {
   beforeAll(async () => {
@@ -47,6 +57,54 @@ describe('Redis identity repository', () => {
     await execFileAsync('docker', ['rm', '--force', containerName]).catch(() => undefined);
   });
 
+  it('atomically creates an invited member with the first device credential', async () => {
+    const prefix = `identity:test:${randomUUID()}`;
+    const repository = new RedisIdentityRepository(redis, prefix);
+    const member: Member = {
+      createdAt: 100,
+      displayName: '受邀成员',
+      id: MEMBER_ONE,
+      quotaProfileId: 'member',
+      status: 'active',
+      updatedAt: 100,
+    };
+    const first = issueAccessKey();
+    const firstCredential = {
+      createdAt: 100,
+      id: first.credentialId,
+      label: 'Mac mini',
+      memberId: MEMBER_ONE,
+      secretDigest: first.secretDigest,
+      status: 'active' as const,
+    };
+
+    await expect(repository.createMemberWithCredential(member, firstCredential)).resolves.toBe(
+      true,
+    );
+    await expect(repository.getMember(MEMBER_ONE)).resolves.toEqual(member);
+    await expect(repository.getCredential(first.credentialId)).resolves.toEqual(firstCredential);
+
+    const second = issueAccessKey();
+    await expect(
+      repository.createMemberWithCredential(member, {
+        ...firstCredential,
+        id: second.credentialId,
+        secretDigest: second.secretDigest,
+      }),
+    ).resolves.toBe(false);
+    await expect(repository.getCredential(second.credentialId)).resolves.toBeUndefined();
+    await expect(repository.listCredentials(MEMBER_ONE)).resolves.toHaveLength(1);
+
+    const collidingMember: Member = { ...member, id: MEMBER_SHORT };
+    await expect(
+      repository.createMemberWithCredential(collidingMember, {
+        ...firstCredential,
+        memberId: MEMBER_SHORT,
+      }),
+    ).resolves.toBe(false);
+    await expect(repository.getMember(MEMBER_SHORT)).resolves.toBeUndefined();
+  });
+
   it('persists members and credentials with their lookup indexes', async () => {
     const prefix = `identity:test:${randomUUID()}`;
     const repository = new RedisIdentityRepository(redis, prefix);
@@ -54,7 +112,7 @@ describe('Redis identity repository', () => {
     await repository.putMember({
       createdAt: 100,
       displayName: '成员一',
-      id: 'member-1',
+      id: MEMBER_ONE,
       quotaProfileId: 'member',
       status: 'active',
       updatedAt: 100,
@@ -63,12 +121,12 @@ describe('Redis identity repository', () => {
       createdAt: 100,
       id: issued.credentialId,
       label: 'Mac mini',
-      memberId: 'member-1',
+      memberId: MEMBER_ONE,
       secretDigest: issued.secretDigest,
       status: 'active',
     });
 
-    await expect(repository.getMember('member-1')).resolves.toMatchObject({
+    await expect(repository.getMember(MEMBER_ONE)).resolves.toMatchObject({
       displayName: '成员一',
       quotaProfileId: 'member',
     });
@@ -89,7 +147,7 @@ describe('Redis identity repository', () => {
     await repository.putMember({
       createdAt: 100,
       displayName: '成员一',
-      id: 'member-1',
+      id: MEMBER_ONE,
       quotaProfileId: 'member',
       status: 'active',
       updatedAt: 100,
@@ -98,7 +156,7 @@ describe('Redis identity repository', () => {
       createdAt: 100,
       id: issued.credentialId,
       label: 'iPhone',
-      memberId: 'member-1',
+      memberId: MEMBER_ONE,
       secretDigest: issued.secretDigest,
       status: 'active',
     });
@@ -107,8 +165,8 @@ describe('Redis identity repository', () => {
       createdAt,
       credentialId: issued.credentialId,
       expiresAt: createdAt + 60_000,
-      idDigest: 'session-digest-1',
-      memberId: 'member-1',
+      idDigest: SESSION_DIGEST_ONE,
+      memberId: MEMBER_ONE,
     };
 
     await expect(repository.createSession(session, createdAt)).resolves.toBe(true);
@@ -147,7 +205,7 @@ describe('Redis identity repository', () => {
     await repository.putMember({
       createdAt,
       displayName: '成员一',
-      id: 'member-1',
+      id: MEMBER_ONE,
       quotaProfileId: 'member',
       status: 'active',
       updatedAt: createdAt,
@@ -160,7 +218,7 @@ describe('Redis identity repository', () => {
         createdAt,
         id: issued.credentialId,
         label,
-        memberId: 'member-1',
+        memberId: MEMBER_ONE,
         secretDigest: issued.secretDigest,
         status: 'active',
       });
@@ -170,8 +228,8 @@ describe('Redis identity repository', () => {
         createdAt,
         credentialId: first.credentialId,
         expiresAt: createdAt + 60_000,
-        idDigest: 'session-first',
-        memberId: 'member-1',
+        idDigest: SESSION_FIRST,
+        memberId: MEMBER_ONE,
       },
       createdAt,
     );
@@ -180,8 +238,8 @@ describe('Redis identity repository', () => {
         createdAt,
         credentialId: second.credentialId,
         expiresAt: createdAt + 60_000,
-        idDigest: 'session-second',
-        memberId: 'member-1',
+        idDigest: SESSION_SECOND,
+        memberId: MEMBER_ONE,
       },
       createdAt,
     );
@@ -192,15 +250,15 @@ describe('Redis identity repository', () => {
       credential: { id: first.credentialId, status: 'revoked' },
       deletedSessions: 1,
     });
-    await expect(repository.getSession('session-first')).resolves.toBeUndefined();
-    await expect(repository.getSession('session-second')).resolves.toBeDefined();
+    await expect(repository.getSession(SESSION_FIRST)).resolves.toBeUndefined();
+    await expect(repository.getSession(SESSION_SECOND)).resolves.toBeDefined();
     await expect(
-      repository.updateMemberStatus('member-1', 'suspended', createdAt + 2),
+      repository.updateMemberStatus(MEMBER_ONE, 'suspended', createdAt + 2),
     ).resolves.toMatchObject({
       deletedSessions: 1,
       member: { id: 'member-1', status: 'suspended', updatedAt: createdAt + 2 },
     });
-    await expect(repository.getSession('session-second')).resolves.toBeUndefined();
+    await expect(repository.getSession(SESSION_SECOND)).resolves.toBeUndefined();
   });
 
   it('expires member and credential indexes with their latest session', async () => {
@@ -211,7 +269,7 @@ describe('Redis identity repository', () => {
     await repository.putMember({
       createdAt,
       displayName: '短会话成员',
-      id: 'member-short',
+      id: MEMBER_SHORT,
       quotaProfileId: 'member',
       status: 'active',
       updatedAt: createdAt,
@@ -220,7 +278,7 @@ describe('Redis identity repository', () => {
       createdAt,
       id: issued.credentialId,
       label: '临时设备',
-      memberId: 'member-short',
+      memberId: MEMBER_SHORT,
       secretDigest: issued.secretDigest,
       status: 'active',
     });
@@ -229,8 +287,8 @@ describe('Redis identity repository', () => {
         createdAt,
         credentialId: issued.credentialId,
         expiresAt: createdAt + 250,
-        idDigest: 'session-short',
-        memberId: 'member-short',
+        idDigest: SESSION_SHORT,
+        memberId: MEMBER_SHORT,
       },
       createdAt,
     );
@@ -247,10 +305,10 @@ describe('Redis identity repository', () => {
     const prefix = `identity:test:${randomUUID()}`;
     const repository = new RedisIdentityRepository(redis, prefix);
     const issued = issueAccessKey();
-    const member = {
+    const member: Member = {
       createdAt: 100,
       displayName: '成员一',
-      id: 'member-1',
+      id: MEMBER_ONE,
       quotaProfileId: 'member',
       status: 'active' as const,
       updatedAt: 100,
@@ -273,7 +331,7 @@ describe('Redis identity repository', () => {
           createdAt: 200,
           credentialId: credential.id,
           expiresAt: 300,
-          idDigest: 'session-digest-2',
+          idDigest: SESSION_DIGEST_TWO,
           memberId: member.id,
         },
         200,
@@ -288,7 +346,7 @@ describe('Redis identity repository', () => {
           createdAt: 300,
           credentialId: credential.id,
           expiresAt: 400,
-          idDigest: 'session-digest-3',
+          idDigest: SESSION_DIGEST_THREE,
           memberId: member.id,
         },
         300,

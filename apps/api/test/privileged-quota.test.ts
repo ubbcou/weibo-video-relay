@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { createVisitorIdentity } from '../src/identity/identity-module.js';
 import { createMemoryPreviewProtectionStore } from '../src/preview/preview-protection.js';
 import { createPrivilegedQuotaPolicy } from '../src/runtime/privileged-quota.js';
 
@@ -13,27 +14,31 @@ describe('privileged quota configuration', () => {
       PRIVILEGED_PREVIEW_MINUTE_LIMIT: '25',
     });
 
-    expect(policy.resolveDownloadRateLimits('::ffff:203.0.113.8')).toEqual({
+    expect(policy.resolveDownloadRateLimits(visitor('::ffff:203.0.113.8'))).toEqual({
       dailyLimit: 80,
       minuteLimit: 15,
     });
-    expect(policy.resolvePreviewRateLimits('2001:db8::8')).toEqual({
+    expect(policy.resolvePreviewRateLimits(visitor('2001:db8::8'))).toEqual({
       dailyLimit: 160,
       minuteLimit: 25,
     });
-    expect(policy.resolveDownloadRateLimits('203.0.113.9')).toBeUndefined();
-    expect(policy.resolvePreviewRateLimits('203.0.113.9')).toBeUndefined();
-    expect(policy.resolveDownloadRateLimits('not-an-ip')).toBeUndefined();
+    expect(policy.resolveDownloadRateLimits(visitor('203.0.113.9'))).toBeUndefined();
+    expect(policy.resolvePreviewRateLimits(visitor('203.0.113.9'))).toBeUndefined();
+    expect(policy.resolveDownloadRateLimits(visitor('not-an-ip'))).toBeUndefined();
+    expect(policy.resolveDownloadRateLimits(member('203.0.113.9'))).toEqual({
+      dailyLimit: 80,
+      minuteLimit: 15,
+    });
   });
 
   it('uses safe privileged defaults when only the IP list is configured', () => {
     const policy = createPrivilegedQuotaPolicy({ PRIVILEGED_IPS: '203.0.113.8' });
 
-    expect(policy.resolveDownloadRateLimits('203.0.113.8')).toEqual({
+    expect(policy.resolveDownloadRateLimits(visitor('203.0.113.8'))).toEqual({
       dailyLimit: 100,
       minuteLimit: 20,
     });
-    expect(policy.resolvePreviewRateLimits('203.0.113.8')).toEqual({
+    expect(policy.resolvePreviewRateLimits(visitor('203.0.113.8'))).toEqual({
       dailyLimit: 200,
       minuteLimit: 30,
     });
@@ -57,22 +62,31 @@ describe('privileged quota configuration', () => {
       PRIVILEGED_PREVIEW_DAILY_LIMIT: '3',
       PRIVILEGED_PREVIEW_MINUTE_LIMIT: '3',
     });
-    const store = createMemoryPreviewProtectionStore({
-      resolveRateLimits: policy.resolvePreviewRateLimits,
-    });
+    const store = createMemoryPreviewProtectionStore();
     const now = Date.UTC(2026, 6, 30, 8);
+    const limits = policy.resolvePreviewRateLimits(visitor('203.0.113.8'));
+    const privilegedSubject = createVisitorIdentity('203.0.113.8').usageSubject;
+    const ordinarySubject = createVisitorIdentity('203.0.113.9').usageSubject;
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      expect((await store.consumeQuota('203.0.113.8', now)).allowed).toBe(true);
+      expect((await store.consumeQuota(privilegedSubject, now, limits)).allowed).toBe(true);
     }
-    expect(await store.consumeQuota('203.0.113.8', now)).toMatchObject({
+    expect(await store.consumeQuota(privilegedSubject, now, limits)).toMatchObject({
       allowed: false,
       limit: 'minute',
       quota: { dailyRemaining: 0, minuteRemaining: 0 },
     });
-    expect(await store.consumeQuota('203.0.113.9', now)).toMatchObject({
+    expect(await store.consumeQuota(ordinarySubject, now)).toMatchObject({
       allowed: true,
       quota: { dailyRemaining: 19, minuteRemaining: 9 },
     });
   });
 });
+
+function visitor(clientIp: string) {
+  return { clientIp, quotaProfileId: 'visitor' };
+}
+
+function member(clientIp: string) {
+  return { clientIp, quotaProfileId: 'member' };
+}

@@ -64,10 +64,10 @@
 | `02-redis-identity-repository`        | Redis 身份仓储         | ready-for-human | 01            |
 | `03-identity-operations`              | 私有身份运维命令       | ready-for-human | 02            |
 | `04-session-http`                     | 浏览器会话 HTTP 接口   | ready-for-human | 02            |
-| `05-request-identity-and-usage`       | 请求身份与成员额度     | ready-for-agent | 04            |
-| `06-task-ownership-v2`                | 任务所有权 V2          | ready-for-agent | 05            |
-| `07-web-session-experience`           | 成员会话 Web 体验      | ready-for-agent | 05            |
-| `08-identity-operations-and-recovery` | 运维手册与恢复能力     | ready-for-agent | 04            |
+| `05-request-identity-and-usage`       | 请求身份与成员额度     | ready-for-human | 04            |
+| `06-task-ownership-v2`                | 任务所有权 V2          | ready-for-human | 05            |
+| `07-web-session-experience`           | 成员会话 Web 体验      | ready-for-human | 05            |
+| `08-identity-operations-and-recovery` | 运维手册与恢复能力     | ready-for-human | 04            |
 | `09-dual-track-production-rollout`    | 签名双轨生产发布       | ready-for-human | 06、07、08    |
 | `10-retire-privileged-ip`             | 退役 IP 特权回退       | ready-for-human | 09 与观察窗口 |
 

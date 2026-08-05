@@ -267,7 +267,7 @@ sudo wb-release-agent rollback
 
 本项目没有关系型数据库。需要一起保护的状态是：
 
-- Redis AOF/RDB：队列、任务、额度、授权、预留和文件引用；
+- Redis AOF/RDB：成员、凭证、会话、队列、任务、额度、授权、预留和文件引用；
 - downloads：仍在 30 分钟有效期内的 MP4；
 - 宿主机 `/etc/letsencrypt`：由主机级备份统一保护，应用备份不会复制其他域名的证书；
 - `/etc/letsencrypt/cloudflare.ini`：包含 DNS API Token，必须单独进入加密的主机密钥备份；
@@ -279,11 +279,13 @@ sudo wb-release-agent rollback
 sudo BACKUP_ROOT=/var/backups/wb-ifnet ./scripts/backup-production.sh
 sudo ls -la /var/backups/wb-ifnet/<UTC_TIMESTAMP>
 sudo sha256sum -c /var/backups/wb-ifnet/<UTC_TIMESTAMP>/SHA256SUMS
+sudo cat /var/backups/wb-ifnet/<UTC_TIMESTAMP>/identity-record-counts.txt
 ```
 
 备份脚本使用 `docker compose start` 恢复备份前已经存在的容器和不可变镜像，并等待 Redis、API、
 Worker 和 edge 重新健康；不得改成未携带发布镜像变量的普通 `compose up`，否则可能错误构建
-默认本地镜像。
+默认本地镜像。`identity-record-counts.txt` 只记录 `identity:v1` 的成员、凭证和会话数量，不包含
+成员 ID、凭证 ID、会话摘要或秘密，并与 Redis/downloads 归档一起进入 `SHA256SUMS`。
 
 把备份复制到异机加密存储，并设置生命周期。恢复前先停止服务，确认目标卷为空，再逐个解包：
 
@@ -305,7 +307,8 @@ docker run --rm -v wb_ifnet_redis_data:/target \
 ```
 
 如果 `.env.production` 使用了自定义卷名，恢复命令也必须使用相同名称。恢复后检查 Redis 日志、
-就绪状态、任务恢复和下载目录对账结果。
+就绪状态、任务恢复、下载目录对账以及成员、凭证状态和备份时有效的浏览器会话。身份操作与详细
+恢复检查见 [身份运维与恢复运行手册](./identity-operations.md)。
 
 ## 8. 回滚
 
