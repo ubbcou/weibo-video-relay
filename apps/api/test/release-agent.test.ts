@@ -135,6 +135,15 @@ describe('signed production release agent', () => {
     expect(previous.runId).toBe(42);
   });
 
+  it('reports the configured systemd mode when status is run directly', async () => {
+    const fixture = await createFixture(42, 1);
+    await writeFile(fixture.agentEnvironmentFile, 'DEPLOYMENT_MODE=apply\n');
+
+    const { stdout } = await runAgent(fixture, 'status', {});
+
+    expect(JSON.parse(stdout)).toMatchObject({ mode: 'apply' });
+  });
+
   async function createFixture(runId: number, runAttempt: number) {
     const root = await mkdtemp(join(tmpdir(), 'wb-release-agent-'));
     temporaryDirectories.push(root);
@@ -143,6 +152,7 @@ describe('signed production release agent', () => {
     const intentFile = join(root, 'deployment-intent.json');
     const tagsFile = join(root, 'tags.txt');
     const environmentFile = join(root, 'production.env');
+    const agentEnvironmentFile = join(root, 'agent.env');
     const deployLog = join(root, 'deploy.log');
     const toolLog = join(root, 'tools.log');
     const deployScript = join(binDirectory, 'deploy-production');
@@ -193,6 +203,7 @@ printf '%s|%s\\n' "$APP_IMAGE_REF" "$EDGE_IMAGE_REF" >> "$FAKE_DEPLOY_LOG"
       intentFile,
       tagsFile,
       environmentFile,
+      agentEnvironmentFile,
       deployLog,
       toolLog,
       deployScript,
@@ -211,6 +222,7 @@ printf '%s|%s\\n' "$APP_IMAGE_REF" "$EDGE_IMAGE_REF" >> "$FAKE_DEPLOY_LOG"
       env: {
         ...process.env,
         COSIGN_BIN: fixture.cosign,
+        AGENT_ENV_FILE: fixture.agentEnvironmentFile,
         DEPLOYMENT_STATE_DIR: fixture.stateDirectory,
         DEPLOY_SCRIPT: fixture.deployScript,
         DOCKER_BIN: fixture.docker,

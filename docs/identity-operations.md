@@ -19,7 +19,7 @@ cd /opt/wb-ifnet/app
 identity() {
   sudo docker compose \
     --project-name wb-ifnet \
-    --env-file .env.production \
+    --env-file /etc/wb-release-agent/production.env \
     -f compose.yaml \
     -f compose.host-production.yaml \
     exec -T api wb-identity "$@"
@@ -118,7 +118,7 @@ identity session revoke-all <member-id>
 ```bash
 sudo docker compose \
   --project-name wb-ifnet \
-  --env-file .env.production \
+  --env-file /etc/wb-release-agent/production.env \
   -f compose.yaml \
   -f compose.host-production.yaml \
   restart api
