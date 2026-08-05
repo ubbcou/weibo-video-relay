@@ -9,7 +9,9 @@ trusted_image_prefix=${TRUSTED_IMAGE_PREFIX:-ghcr.io/ubbcou/weibo-video-relay}
 promotion_workflow=${PROMOTION_WORKFLOW:-promote-production.yml}
 build_workflow=${BUILD_WORKFLOW:-ci.yml}
 oidc_issuer=${COSIGN_OIDC_ISSUER:-https://token.actions.githubusercontent.com}
+deployment_mode_was_set=${DEPLOYMENT_MODE+x}
 deployment_mode=${DEPLOYMENT_MODE:-observe}
+agent_environment_file=${AGENT_ENV_FILE:-/etc/wb-release-agent/agent.env}
 state_directory=${DEPLOYMENT_STATE_DIR:-/var/lib/wb-release-agent}
 runtime_directory=${DEPLOYMENT_RUNTIME_DIR:-/usr/local/lib/wb-release-agent/runtime}
 environment_file=${ENV_FILE:-/etc/wb-release-agent/production.env}
@@ -300,6 +302,12 @@ rollback() {
 
 status() {
   mkdir -p "$state_directory"
+  status_mode=$deployment_mode
+  if [ -z "$deployment_mode_was_set" ] && [ -f "$agent_environment_file" ]; then
+    while IFS='=' read -r key value; do
+      [ "$key" != DEPLOYMENT_MODE ] || status_mode=$value
+    done < "$agent_environment_file"
+  fi
   current_file=/dev/null
   previous_file=/dev/null
   observed_file=/dev/null
@@ -307,7 +315,7 @@ status() {
   [ ! -f "$state_directory/previous.json" ] || previous_file="$state_directory/previous.json"
   [ ! -f "$state_directory/observed.json" ] || observed_file="$state_directory/observed.json"
   "$jq_bin" -n \
-    --arg mode "$deployment_mode" \
+    --arg mode "$status_mode" \
     --slurpfile current "$current_file" \
     --slurpfile previous "$previous_file" \
     --slurpfile observed "$observed_file" \
